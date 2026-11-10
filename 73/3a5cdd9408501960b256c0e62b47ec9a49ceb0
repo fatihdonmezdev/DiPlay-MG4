@@ -1,0 +1,20 @@
+mobile/build.gradle.kts
+  h_13156fdc9702b5 20-21
+scripts/build_mg4.sh
+  h_13156fdc9702b5 29
+shared/src/main/java/com/saicmotor/common/CommandParcelable.java
+  h_13156fdc9702b5 1-75
+shared/src/main/java/com/shilapi/xcertplay/orchestration/CarPlayController.kt
+  h_13156fdc9702b5 24,1278,1282,1284-1289,1297-1301,1304-1307,1314-1325,1327-1333
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "733a5cdd9408501960b256c0e62b47ec9a49ceb0",
+  "prompts": {},
+  "humans": {
+    "h_13156fdc9702b5": {
+      "author": "fatihdonmezdev <fdonmez_1512@hotmail.com>"
+    }
+  }
+}
