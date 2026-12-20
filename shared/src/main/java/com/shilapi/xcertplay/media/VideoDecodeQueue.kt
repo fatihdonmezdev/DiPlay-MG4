@@ -29,25 +29,45 @@ internal class VideoDecodeQueue(
     private val maxBytes: Int = 8 * 1024 * 1024,
 ) {
     private val jobs = LinkedBlockingQueue<VideoJob>()
+    // O(1) queue accounting: scanning/copying queued frames on every incoming frame stalled
+    // the AirPlay receive thread during bursts.
+    private var frameCount = 0
+    private var frameBytes = 0L
 
     @Synchronized fun offer(job: VideoJob) {
         if (job is VideoJob.Frame) {
-            val frames = jobs.filterIsInstance<VideoJob.Frame>()
-            if (frames.size >= maxFrames || frames.sumOf { it.nalus.size.toLong() } + job.nalus.size > maxBytes) {
-                discardFrames()
+            if (frameCount >= maxFrames || frameBytes + job.nalus.size > maxBytes) {
+                discardFramesLocked()
                 jobs.offer(VideoJob.Resync)
             }
             // A single oversized frame is also a lost reference chain.
             if (job.nalus.size > maxBytes) return
+            frameCount++
+            frameBytes += job.nalus.size
         }
         jobs.offer(job)
     }
 
     @Synchronized fun discardFrames() {
-        jobs.removeIf { it is VideoJob.Frame || it is VideoJob.Resync }
+        discardFramesLocked()
     }
 
-    fun poll(timeoutMillis: Long): VideoJob? = jobs.poll(timeoutMillis, TimeUnit.MILLISECONDS)
+    private fun discardFramesLocked() {
+        jobs.removeIf { it is VideoJob.Frame || it is VideoJob.Resync }
+        frameCount = 0
+        frameBytes = 0L
+    }
+
+    fun poll(timeoutMillis: Long): VideoJob? {
+        val job = jobs.poll(timeoutMillis, TimeUnit.MILLISECONDS)
+        if (job is VideoJob.Frame) {
+            synchronized(this) {
+                frameCount = (frameCount - 1).coerceAtLeast(0)
+                frameBytes = (frameBytes - job.nalus.size).coerceAtLeast(0L)
+            }
+        }
+        return job
+    }
 }
 
 /** Drain output while waiting for input: full output buffers can otherwise starve input forever. */

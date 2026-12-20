@@ -817,7 +817,7 @@ class CarPlayHostActivity : ComponentActivity() {
         }
         panel.addView(stage)
         panel.addView(TextView(this).apply {
-            text = if (wirelessEnabled) getString(R.string.keep_your_iphone_nearby_with_bluetooth_and_wi_fi_on_allow)
+            text = if (wirelessEnabled) getString(R.string.wifi_only_keep_iphone_nearby)
                 else getString(R.string.use_a_usb_data_cable_and_unlock_your_iphone_allow_trust_an)
             textSize = 17f; gravity = Gravity.CENTER; setTextColor(Color.rgb(168, 182, 202))
             setPadding(0, dp(14), 0, dp(24))
@@ -2534,12 +2534,13 @@ class CarPlayHostActivity : ComponentActivity() {
             is CarPlayStatus.HotspotReady -> HotspotStatus(
                 state = getString(R.string.ready),
                 ssid = status.ssid,
+                passphrase = status.passphrase,
                 band = status.band,
                 channel = status.channel,
                 backend = status.backend,
             )
             CarPlayStatus.WaitingForPairedIphone ->
-                hotspotStatus.copy(state = getString(R.string.waiting_for_paired_iphone))
+                hotspotStatus.copy(state = getString(R.string.waiting_for_iphone_hotspot))
             CarPlayStatus.ConnectingBluetooth ->
                 hotspotStatus.copy(state = getString(R.string.connecting_bluetooth))
             CarPlayStatus.RunningWireless ->
@@ -2563,6 +2564,9 @@ class CarPlayHostActivity : ComponentActivity() {
         hotspotStatusView?.text = buildString {
             append(getString(R.string.hotspot_wireless_prefix)).append(status.state)
             status.ssid?.let { append(getString(R.string.hotspot_ssid_prefix)).append(it) }
+            status.passphrase?.takeIf { it.isNotBlank() }?.let {
+                append(getString(R.string.hotspot_password_prefix)).append(it)
+            }
             status.backend?.let { append(getString(R.string.hotspot_backend_prefix)).append(it) }
             status.band?.let { append(getString(R.string.hotspot_band_prefix)).append(it) }
             status.channel?.let {
@@ -2802,11 +2806,10 @@ class CarPlayHostActivity : ComponentActivity() {
             oemLabel = oemLabel,
             icons = listOf(loadAirPlayIcon()),
             videoInCar = com.shilapi.xcertplay.hud.BydOutputSettings.videoWhileParked(this),
-            // Screen-only CarPlay: the renderer deliberately drops the "media" stream so the
-            // MG's own A2DP keeps playing. If we still advertised audio output, the iPhone
-            // would hand media over to CarPlay, we would discard it, and the Bluetooth music
-            // would cut out and never resume.
-            disableAudioOutput = true,
+            // Wi-Fi-only path: CarPlay audio (media, calls, Siri, prompts) is rendered locally
+            // from the AirPlay stream. The car source is still switched to BT Music because the
+            // MG4 only routes local Android audio while that source is selected.
+            disableAudioOutput = false,
         )
     }
 
@@ -3382,15 +3385,26 @@ class CarPlayHostActivity : ComponentActivity() {
     private val startupHotspotWarning = Runnable {
         if (shuttingDown.get() || activeAirPlaySession != null || !wirelessEnabled || menuOpen) return@Runnable
         if (com.shilapi.xcertplay.network.CarHotspotStatus.hasConnectedClient() != true) {
-            setConnectionStage(getString(R.string.iphone_not_on_car_hotspot, manualHotspotSsid))
+            setConnectionStage(hotspotJoinPrompt())
             appendLog("Startup watchdog: no active hotspot client detected")
+        }
+    }
+
+    private fun hotspotJoinPrompt(): String {
+        val ssid = hotspotStatus.ssid?.takeIf { it.isNotBlank() } ?: manualHotspotSsid
+        val passphrase = hotspotStatus.passphrase?.takeIf { it.isNotBlank() } ?: manualHotspotPassphrase
+        return when {
+            ssid.isNotBlank() && passphrase.isNotBlank() ->
+                getString(R.string.wifi_only_iphone_not_on_hotspot_password, ssid, passphrase)
+            ssid.isNotBlank() -> getString(R.string.iphone_not_on_car_hotspot, ssid)
+            else -> getString(R.string.waiting_for_iphone_hotspot)
         }
     }
 
     private val startupTimeout = Runnable {
         if (shuttingDown.get() || activeAirPlaySession != null || !wirelessEnabled || menuOpen) return@Runnable
         if (startupWatchdogAttempts >= MAX_STARTUP_WATCHDOG_RETRIES) {
-            setConnectionStage(getString(R.string.iphone_not_on_car_hotspot, manualHotspotSsid))
+            setConnectionStage(hotspotJoinPrompt())
             appendLog("Startup watchdog: retry limit reached")
             return@Runnable
         }
@@ -3569,18 +3583,7 @@ class CarPlayHostActivity : ComponentActivity() {
         }
 
         val contacts = CarPlayTouchMapper.contacts(event, view.width, view.height)
-        val queued = controller?.sendTouch(contacts) ?: false
-        when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN,
-            MotionEvent.ACTION_POINTER_DOWN,
-            MotionEvent.ACTION_UP,
-            MotionEvent.ACTION_POINTER_UP,
-            MotionEvent.ACTION_CANCEL -> Log.i(
-                TAG,
-                "touch action=${MotionEvent.actionToString(event.actionMasked)} " +
-                    "pointers=${event.pointerCount} queued=$queued",
-            )
-        }
+        controller?.sendTouch(contacts)
         return true
     }
 
@@ -3641,7 +3644,8 @@ class CarPlayHostActivity : ComponentActivity() {
         message.contains("Failed", true) || message.contains("error", true) ->
             getString(R.string.connection_interrupted_retrying) + "\n" + message
         message.contains("Waiting for iPhone", true) || message.contains("Discovering iPhone", true) -> getString(R.string.connect_your_iphone_with_a_usb_cable)
-        message.contains("paired", true) -> getString(R.string.looking_for_your_paired_iphone)
+        message.contains("join the car hotspot", true) -> getString(R.string.waiting_for_iphone_hotspot)
+        message.contains("paired", true) -> getString(R.string.wifi_only_status_ready)
         message.contains("Bluetooth", true) -> getString(R.string.connecting_to_your_iphone)
         message.contains("reconnect", true) || message.contains("ended", true) -> getString(R.string.reconnecting_to_your_iphone)
         message.contains("control running", true) -> getString(R.string.waiting_for_iphone_hotspot)
@@ -3725,7 +3729,7 @@ class CarPlayHostActivity : ComponentActivity() {
         CarPlayStatus.StartingHotspot -> getString(R.string.starting_wireless_hotspot)
         is CarPlayStatus.HotspotReady ->
             getString(R.string.status_hotspot_ready, backend, ssid, band, if (channel == 0) getString(R.string.auto_value) else channel.toString())
-        CarPlayStatus.WaitingForPairedIphone -> getString(R.string.waiting_for_paired_iphone)
+        CarPlayStatus.WaitingForPairedIphone -> getString(R.string.waiting_for_iphone_hotspot)
         CarPlayStatus.ConnectingBluetooth -> getString(R.string.connecting_bluetooth)
         CarPlayStatus.RunningWireless -> getString(R.string.wireless_carplay_control_running)
         CarPlayStatus.WirelessActive -> getString(R.string.wireless_carplay_active)
@@ -3785,6 +3789,7 @@ class CarPlayHostActivity : ComponentActivity() {
     private data class HotspotStatus(
         val state: String,
         val ssid: String? = null,
+        val passphrase: String? = null,
         val band: String? = null,
         val channel: Int? = null,
         val backend: String? = null,

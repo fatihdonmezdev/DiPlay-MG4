@@ -100,6 +100,7 @@ sealed class CarPlayStatus {
     data object StartingHotspot : CarPlayStatus()
     data class HotspotReady(
         val ssid: String,
+        val passphrase: String,
         val band: String,
         val channel: Int,
         val bssid: String,
@@ -180,7 +181,12 @@ class CarPlayController(
         },
     )
     private val executor: ExecutorService = Executors.newSingleThreadExecutor()
-    private val touchExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val touchExecutor: ExecutorService = Executors.newSingleThreadExecutor { task ->
+        Thread({
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY) }
+            task.run()
+        }, "carplay-touch").apply { isDaemon = true }
+    }
     private val tunnelExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val hostId = UUID.randomUUID().toString().uppercase(Locale.US)
@@ -266,6 +272,24 @@ class CarPlayController(
                 "AirPlay session active controller=${session.controllerId ?: "unknown"} " +
                     "peer=${session.host}",
             )
+            if (config.transport == CarPlayTransport.WIRELESS && !closed) {
+                // Wi-Fi-only path: the AirPlay session itself proves the connection; there is
+                // no Bluetooth/RFCOMM bootstrap or iAP2 tunnel handoff to wait for.
+                wirelessActiveReported.set(true)
+                onStatus(CarPlayStatus.WirelessActive)
+                // The MG4 only plays local audio while its source is BT Music; Radio/FM emits
+                // nothing even when the AudioTrack is active. Select BT Music even without a
+                // Bluetooth link, then release any classic A2DP/AVRCP link to stop the factory
+                // player sending pause to the iPhone.
+                disconnectMg4A2dpAfterHandoff()
+                Thread(
+                    { switchCarSourceToBluetooth() },
+                    "mg4-wifi-bt-source",
+                ).apply {
+                    isDaemon = true
+                    start()
+                }
+            }
             uiListener?.onSessionActive(session)
         }
 
@@ -323,15 +347,11 @@ class CarPlayController(
                 config.transport == CarPlayTransport.WIRELESS &&
                 !closed &&
                 activeSession === session &&
-                isBluetoothHandoffCommand(type) &&
-                wirelessHandoffRequested.compareAndSet(false, true)
+                isBluetoothHandoffCommand(type)
             ) {
-                debugLog(
-                    "wireless CarPlay Bluetooth handoff requested; " +
-                        "waiting for tunnel iAP2 readiness",
-                )
-                armWirelessHandoffWatchdog(wirelessGeneration.get())
-                maybeCompleteWirelessHandoff()
+                // The iPhone may still ask the accessory to release classic Bluetooth when a
+                // CarPlay session starts. Wi-Fi-only mode has no RFCOMM/iAP2 tunnel to wait for.
+                debugLog("wireless CarPlay Bluetooth release command observed; media stays on Wi-Fi")
             }
             uiListener?.onCommand(session, type, params)
         }
@@ -929,6 +949,7 @@ class CarPlayController(
             onStatus(
                 CarPlayStatus.HotspotReady(
                     ssid = hotspotInfo.ssid,
+                    passphrase = hotspotInfo.passphrase,
                     band = hotspotInfo.bandLabel,
                     channel = hotspotInfo.channel,
                     bssid = deviceIdentifier,
@@ -938,6 +959,9 @@ class CarPlayController(
             )
             onStatus(CarPlayStatus.WaitingForPairedIphone)
 
+            // Bluetooth is only the discovery/bootstrap trigger for wireless CarPlay. Audio
+            // stays on the Wi-Fi AirPlay path and the classic A2DP link is released as soon as
+            // the AirPlay session activates.
             val adapter = bluetoothAdapter
                 ?: throw IOException("Bluetooth adapter is unavailable")
             if (!adapter.isEnabled) {
@@ -954,7 +978,7 @@ class CarPlayController(
             wirelessBluetoothDevice = device
             val hostBluetoothMac = accessoryBluetoothMac(adapter)
             debugLog(
-                "wireless selected Bluetooth target name=${device.name ?: "unknown"} " +
+                "wireless selected Bluetooth bootstrap target name=${device.name ?: "unknown"} " +
                     "address=${device.address} localBt=$hostBluetoothMac",
             )
             val wirelessAirPlayConfig = airPlayConfig.copy(
@@ -1104,12 +1128,12 @@ class CarPlayController(
                         )
                         if (!handoffInProgress) {
                             throw IOException(
-                                "Wireless CarPlay control channel closed before tunnel iAP2 ready",
+                                "Wireless CarPlay control channel closed before AirPlay activation",
                             )
                         }
                         debugLog(
-                            "wireless Bluetooth bootstrap closed during handoff; " +
-                                "keeping the Wi-Fi AirPlay tunnel alive",
+                            "wireless Bluetooth bootstrap closed during activation; " +
+                                "keeping the Wi-Fi AirPlay stack alive",
                         )
                     }
                 }
@@ -1123,7 +1147,7 @@ class CarPlayController(
                 return
             }
             if (wirelessActiveReported.get() && error !is Error) {
-                debugLog("wireless RFCOMM control ended after tunnel handoff: ${error.message}")
+                debugLog("wireless control ended after AirPlay activation: ${error.message}")
             } else {
                 debugLog("wireless bring-up failed", error)
                 closeWirelessStack()
@@ -1176,18 +1200,24 @@ class CarPlayController(
                     if (closed || generation != wirelessGeneration.get()) return@execute
                     when (result.terminal) {
                         Iap2WirelessControlTerminal.TIMED_OUT ->
-                            onStatus(CarPlayStatus.ControlEnded)
+                            if (!wirelessActiveReported.get()) onStatus(CarPlayStatus.ControlEnded)
                         Iap2WirelessControlTerminal.CHANNEL_CLOSED ->
-                            onStatus(CarPlayStatus.Failed("Wireless iAP2 tunnel closed"))
+                            if (!wirelessActiveReported.get() && activeSession == null) {
+                                onStatus(CarPlayStatus.Failed("Wireless iAP2 tunnel closed"))
+                            } else {
+                                debugLog("optional wireless iAP2 tunnel closed; AirPlay session stays active")
+                            }
                     }
                 } catch (error: Throwable) {
                     if (!closed && generation == wirelessGeneration.get()) {
                         debugLog("tunneled iAP2 control failed", error)
-                        onStatus(
-                            CarPlayStatus.Failed(
-                                error.message ?: error.javaClass.simpleName,
-                            ),
-                        )
+                        if (!wirelessActiveReported.get()) {
+                            onStatus(
+                                CarPlayStatus.Failed(
+                                    error.message ?: error.javaClass.simpleName,
+                                ),
+                            )
+                        }
                     }
                 } finally {
                     if (wirelessTunnelChannel === channel) wirelessTunnelChannel = null
@@ -1240,38 +1270,14 @@ class CarPlayController(
         wirelessTunnelReady.set(true)
         wirelessConnectionProof.authenticated(generation)
         debugLog(
-            "wireless iAP2 tunnel ready; " +
-                "handoffRequested=${wirelessHandoffRequested.get()}",
+            "wireless iAP2 tunnel ready; active=${wirelessActiveReported.get()}",
         )
-        maybeCompleteWirelessHandoff()
     }
 
     private fun maybeCompleteWirelessHandoff() {
-        if (!wirelessHandoffRequested.get() || !wirelessTunnelReady.get()) return
         if (!wirelessActiveReported.compareAndSet(false, true)) return
-        val generation = wirelessGeneration.get()
-        Thread(
-            {
-                if (
-                    closed ||
-                    phase != Phase.WIRELESS ||
-                    generation != wirelessGeneration.get()
-                ) {
-                    return@Thread
-                }
-                debugLog("wireless handoff ready; closing Bluetooth bootstrap transport; preserving MG Bluetooth audio")
-                closeBluetoothBootstrapTransport()
-                // Hybrid mode: the tunneled iAP2 session no longer needs RFCOMM, but the
-                // factory A2DP/AVRCP profiles must stay connected so the iPhone can send
-                // music through the car's stable Bluetooth audio path.
-                onStatus(CarPlayStatus.WirelessActive)
-                switchCarSourceToBluetooth()
-            },
-            "xcertplay-wireless-handoff",
-        ).apply {
-            isDaemon = true
-            start()
-        }
+        debugLog("wireless session ready; keeping media on the Wi-Fi AirPlay path")
+        onStatus(CarPlayStatus.WirelessActive)
     }
 
     /**
@@ -1290,9 +1296,10 @@ class CarPlayController(
      */
     private fun switchCarSourceToBluetooth() {
         val adapter = bluetoothAdapter
-        if (adapter == null || !adapter.isEnabled) {
-            debugLog("car source: Bluetooth adapter unavailable; leaving source alone")
-            return
+        if (adapter == null) {
+            debugLog("car source: Bluetooth adapter unavailable; selecting BT Music source anyway")
+        } else if (!adapter.isEnabled) {
+            debugLog("car source: Bluetooth radio is off; selecting BT Music source for Wi-Fi audio route")
         }
 
         debugLog("car source: switching source to BT Music and starting play")
@@ -1970,10 +1977,30 @@ class CarPlayController(
     private fun disconnectMg4A2dpAfterHandoff() {
         if (Build.VERSION.SDK_INT != Build.VERSION_CODES.P) return
         val adapter = bluetoothAdapter ?: return
-        val device = wirelessBluetoothDevice ?: return
+        if (!adapter.isEnabled) {
+            debugLog("MG4 Android 9 A2DP release skipped: Bluetooth radio is off")
+            return
+        }
+        val savedAddress = config.wirelessBluetoothDeviceAddress
+        val savedDevice = savedAddress?.let { address ->
+            runCatching {
+                adapter.bondedDevices.orEmpty().firstOrNull { it.address.equals(address, ignoreCase = true) }
+            }.getOrNull()
+        }
+        val latestTargets = {
+            buildSet {
+                addAll(connectedBluetoothDevices(adapter))
+                wirelessBluetoothDevice?.let(::add)
+                savedDevice?.takeIf(::isBluetoothDeviceConnected)?.let(::add)
+            }
+        }
+        if (latestTargets().isEmpty()) {
+            debugLog("MG4 Android 9 A2DP release skipped: no connected classic Bluetooth device")
+            return
+        }
         // The MG Bluetooth service often reconnects A2DP/AVRCP immediately after RFCOMM closes.
         // Repeat across that reconnect window. CarPlay control and calls are already carried by
-        // the authenticated Wi-Fi tunnel, so the phone's classic ACL can safely be released.
+        // the Wi-Fi AirPlay session, so the phone's classic link can safely be released.
         listOf(0L, 2_000L, 5_000L).forEachIndexed { index, delayMillis ->
             Thread({
                 if (delayMillis > 0) {
@@ -1983,10 +2010,21 @@ class CarPlayController(
                         return@Thread
                     }
                 }
-                if (closed || phase != Phase.WIRELESS || !wirelessTunnelReady.get()) return@Thread
-                requestMg4A2dpDisconnect(adapter, device, index + 1)
-                requestMg4AvrcpDisconnect(adapter, device, index + 1)
-                disconnectMg4ClassicLink(device, index + 1)
+                if (closed || phase != Phase.WIRELESS || !wirelessActiveReported.get()) return@Thread
+                val targets = latestTargets()
+                if (targets.isEmpty()) {
+                    debugLog("MG4 Android 9 A2DP release attempt=${index + 1} skipped: no classic device")
+                    return@Thread
+                }
+                debugLog(
+                    "MG4 Android 9 A2DP release attempt=${index + 1} targets=" +
+                        targets.joinToString { it.address },
+                )
+                targets.forEach { device ->
+                    requestMg4A2dpDisconnect(adapter, device, index + 1)
+                    requestMg4AvrcpDisconnect(adapter, device, index + 1)
+                    disconnectMg4ClassicLink(device, index + 1)
+                }
                 disableMg4BluetoothRadio(adapter, index + 1)
             }, "mg4-a2dp-release-${index + 1}").apply {
                 isDaemon = true
@@ -2326,13 +2364,13 @@ class CarPlayController(
             "STEP wifi/ap-ready: backend=$backend ssid=$ssid band=$band " +
                 "channel=$channel bssid=$bssid address=$address"
         CarPlayStatus.WaitingForPairedIphone ->
-            "STEP bt/select: waiting for a paired or connected iPhone"
+            "STEP wifi/wait: waiting for the iPhone to join the car hotspot and start AirPlay"
         CarPlayStatus.ConnectingBluetooth ->
             "STEP bt/rfcomm: connecting to the iPhone iAP2 RFCOMM service"
         CarPlayStatus.RunningWireless ->
             "STEP iap2/wireless: Bluetooth control loop running"
         CarPlayStatus.WirelessActive ->
-            "STEP handoff/complete: tunnel iAP2 ready; Bluetooth bootstrap released"
+            "STEP wifi/active: AirPlay session active; Wi-Fi audio route selected (BT Music source)"
         CarPlayStatus.DiscoveringIphone ->
             "STEP usb/discover: searching for an iPhone USB device"
         CarPlayStatus.WaitingForIphone ->

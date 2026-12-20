@@ -121,6 +121,11 @@ class CarPlayMediaEngine(
         // type 100); only the same (type, audioType) pair replaces a previous stream.
         val streamKey = StreamKey(session, type, audioType)
         val streamId = AudioStreamId(type, audioType)
+        Log.i(
+            TAG,
+            "airplay audio onAudio type=$type audioType=$audioType closingPrevious=${streams.containsKey(streamKey)} " +
+                "activeStreams=${streams.size}",
+        )
         streams.remove(streamKey)?.close()
         audioMeta.remove(streamKey)
         audioCaptures.remove(streamKey)?.close()
@@ -317,6 +322,7 @@ class CarPlayMediaEngine(
         if (type == STREAM_TYPE_DATA) clearPendingIapTunnel(session)
         // TEARDOWN carries only the stream type; release every audioType variant of it.
         val tornDown = streams.keys.filter { it.session === session && it.type == type }
+        Log.i(TAG, "airplay audio onTeardown type=$type closing=${tornDown.size}")
         tornDown.forEach { key ->
             val streamId = AudioStreamId(key.type, key.audioType)
             if (pendingMicrophone.remove(key) != null) sink.onMicrophoneStopped(streamId)
