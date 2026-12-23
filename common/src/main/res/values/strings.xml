@@ -503,4 +503,24 @@
     <string name="ota_download_prompt">Download and install MG4CPlay %1$s? The APK signature and SHA-256 will be verified first.</string>
     <string name="ota_download">Download update</string>
     <string name="ota_failed">Update check failed: %1$s</string>
+    <string name="setup_step_of">Step %1$d of %2$d</string>
+    <string name="setup_title_language">Choose your language</string>
+    <string name="setup_subtitle_language">Select the language for DiPlay. You can change it later in Settings.</string>
+    <string name="setup_title_connection">Choose how to connect</string>
+    <string name="setup_subtitle_connection">Pick the wireless method that matches your car. You can change it later in Settings.</string>
+    <string name="setup_title_hotspot">Car hotspot details</string>
+    <string name="setup_subtitle_hotspot_manual">Turn on the car hotspot in Settings, then copy its exact name (SSID) and password here.</string>
+    <string name="setup_subtitle_hotspot_p2p">Turn on the car’s Wi-Fi switch and allow Location and Nearby devices when asked.</string>
+    <string name="setup_title_connect">Ready to connect</string>
+    <string name="setup_subtitle_connect">Check the summary below, make sure the car hotspot is on, then connect or open DiPlay.</string>
+    <string name="setup_next">Next</string>
+    <string name="setup_back">Back</string>
+    <string name="setup_skip_to_home">Open DiPlay</string>
+    <string name="setup_save_and_continue">Save and continue</string>
+    <string name="setup_hotspot_not_saved">Hotspot details not saved yet</string>
+    <string name="setup_summary_language">Language</string>
+    <string name="setup_summary_method">Connection method</string>
+    <string name="setup_summary_hotspot">Car hotspot</string>
+    <string name="setup_lang_en">English</string>
+    <string name="setup_lang_tr">Türkçe</string>
 </resources>
