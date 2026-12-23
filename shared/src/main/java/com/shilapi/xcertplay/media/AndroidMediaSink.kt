@@ -57,10 +57,11 @@ internal class AudioFocusCoordinator(
 
     @Synchronized
     fun acquire(track: AudioTrack, channel: AudioChannel, attributes: AudioAttributes) {
-        // Focus is only taken when the user asked for it. The MG4 override that used to force it
-        // on assumed the classic Bluetooth radio was shut down after handoff; in hybrid mode the
-        // radio stays up, so grabbing focus here makes the factory AVRCP owner pause the music.
-        if (!enabled || manager == null || channel == AudioChannel.NAVIGATION) return
+        // MG4 needs audio focus to open the vehicle media output. The wireless controller now
+        // releases the classic Bluetooth A2DP/AVRCP link, so the factory AVRCP owner cannot
+        // respond to this focus request by pausing the iPhone. Audio itself stays on Wi-Fi.
+        val forceOnMg4 = Build.VERSION.SDK_INT == Build.VERSION_CODES.P
+        if ((!enabled && !forceOnMg4) || manager == null || channel == AudioChannel.NAVIGATION) return
         active[track] = Entry(channel, attributes)
         refreshRequest()
     }
@@ -92,6 +93,19 @@ internal class AudioFocusCoordinator(
             .build()
         request = next
         requestedChannel = primary.channel
+        if (Build.VERSION.SDK_INT == Build.VERSION_CODES.P && primary.channel == AudioChannel.MEDIA) {
+            // The factory Bluetooth source can leave STREAM_MUSIC muted or at zero. Open that
+            // local Android path before requesting focus; audio still comes from Wi-Fi.
+            runCatching { manager?.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0) }
+            val current = runCatching { manager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: 0 }.getOrDefault(0)
+            val maximum = runCatching { manager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: 0 }.getOrDefault(0)
+            if (current == 0 && maximum > 0) {
+                runCatching { manager?.setStreamVolume(AudioManager.STREAM_MUSIC, maxOf(1, maximum / 3), 0) }
+            }
+            runCatching {
+                report("Audio: MG4 media route forced stream=3 volume=${manager?.getStreamVolume(AudioManager.STREAM_MUSIC)} max=$maximum")
+            }
+        }
         val result = manager?.requestAudioFocus(next)
         val line = "Audio: focus requested channel=${primary.channel} gain=$gain granted=$result activeTracks=${active.size}"
         Log.i(TAG, line)
@@ -232,21 +246,17 @@ class AndroidMediaSink(
     }
 
     override fun onAudioStarted(id: AudioStreamId, format: AudioFormat, firstSample: Int) {
-        if (format.audioType == "media") {
-            onAudioDiagnostic(
-                "Audio: hybrid MG Bluetooth media; local CarPlay renderer bypassed",
-            )
-            return
-        }
+        Log.i("xcertplay-usb", "sink audio started id=$id codec=${format.codec} audioType=${format.audioType}")
         audioRenderer(id, format).start()
+        if (format.audioType == "media") updateMediaAudio(id, true)
     }
 
     override fun onAudioRtp(id: AudioStreamId, format: AudioFormat, rtp: ByteArray, sample: Int) {
-        if (format.audioType == "media") return
         audioRenderer(id, format).submit(rtp, sample)
     }
 
     override fun onAudioStopped(id: AudioStreamId) {
+        Log.i("xcertplay-usb", "sink audio stopped id=$id activeRenderers=${audioRenderers.size}")
         audioRenderers.remove(id)?.close()
         updateMediaAudio(id, false)
     }
@@ -364,6 +374,8 @@ private class VideoDecoder(
     }
 
     private fun run() {
+        // Keep the media pipeline ahead of ordinary background work on this low-power CPU.
+        runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY) }
         try {
             while (running) {
                 val job = queue.poll(5)
@@ -692,13 +704,14 @@ private class AudioRenderer(
     private val mediaBufferMillis: Int,
     private val report: (String) -> Unit,
 ) : Closeable {
-    private data class AudioPacket(val rtp: ByteArray, val sample: Int)
+    private data class AudioPacket(val rtp: ByteArray, val sample: Int, val submitNs: Long)
 
     private var trackAttributes: AudioAttributes? = null
     private var mappedChannel: AudioChannel? = null
     private val queue = LinkedBlockingQueue<AudioPacket>(MAX_QUEUED_PACKETS)
     @Volatile private var running = true
     @Volatile private var started = false
+    private val processStartNs = System.nanoTime()
     private var codec: MediaCodec? = null
     private var track: AudioTrack? = null
     private var pcm = ByteArray(64 * 1024)
@@ -718,6 +731,13 @@ private class AudioRenderer(
     private val packetsDropped = AtomicInteger()
     private val lastArrivalNs = AtomicLong()
     private val maxArrivalGapMs = AtomicLong()
+    private var rxGapsOverThreshold = 0
+    private var rxGapOverThresholdMaxMs = 0L
+    private var queueWaitMaxMs = 0L
+    private var lastQueueWaitLogNs = 0L
+    private var writeStallCount = 0
+    private var writeStallMaxMs = 0L
+    private var totalUnderruns = 0
     private val frameBytes = if (format.channels >= 2) 4 else 2
     private var totalWrittenFrames = 0L
     private var writtenFramesThisWindow = 0L
@@ -744,13 +764,26 @@ private class AudioRenderer(
     }
 
     fun submit(rtp: ByteArray, sample: Int) {
+        val now = System.nanoTime()
         if (started) {
             packetsReceived.incrementAndGet()
-            val now = System.nanoTime()
             val previous = lastArrivalNs.getAndSet(now)
-            if (previous != 0L) maxArrivalGapMs.accumulateAndGet((now - previous) / 1_000_000L, ::maxOf)
+            if (previous != 0L) {
+                val gapMs = (now - previous) / 1_000_000L
+                maxArrivalGapMs.accumulateAndGet(gapMs, ::maxOf)
+                if (gapMs >= RX_GAP_LOG_MS) {
+                    rxGapsOverThreshold++
+                    if (gapMs > rxGapOverThresholdMaxMs) rxGapOverThresholdMaxMs = gapMs
+                    Log.i(
+                        TAG,
+                        "audio rx gap audioType=${format.audioType} packet=${packetsReceived.get()} " +
+                            "gapMs=$gapMs queue=${queue.size} playing=$playbackStarted " +
+                            "uptimeMs=${(now - processStartNs) / 1_000_000L}",
+                    )
+                }
+            }
         }
-        if (!started || !queue.offer(AudioPacket(rtp, sample))) {
+        if (!started || !queue.offer(AudioPacket(rtp, sample, now))) {
             if (started) packetsDropped.incrementAndGet()
             if (started && !droppedPacketsLogged) {
                 droppedPacketsLogged = true
@@ -763,10 +796,23 @@ private class AudioRenderer(
     override fun close() {
         running = false
         thread.interrupt()
+        val currentTrack = track
+        val head = runCatching { currentTrack?.playbackHeadPosition?.toLong()?.and(0xffff_ffffL) }.getOrNull()
+        Log.i(
+            TAG,
+            "audio renderer close requested audioType=${format.audioType} queue=${queue.size} " +
+                "playing=$playbackStarted totalWrittenFrames=$totalWrittenFrames playbackHead=${head ?: -1} " +
+                "uptimeMs=${(System.nanoTime() - processStartNs) / 1_000_000L}",
+        )
+        // Drop queued audio immediately when the phone stops the stream instead of waiting for
+        // the renderer thread to drain its 1+ second buffer.
+        runCatching { currentTrack?.pause() }
+        runCatching { currentTrack?.flush() }
     }
 
     private fun run() {
         try {
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO) }
             when (format.codec) {
                 AudioCodecKind.AAC_LC -> configureCodec(MediaFormat.MIMETYPE_AUDIO_AAC)
                 AudioCodecKind.OPUS -> configureCodec(MediaFormat.MIMETYPE_AUDIO_OPUS)
@@ -888,10 +934,14 @@ private class AudioRenderer(
         val capacityBytes = plan.trackBufferBytes
         trackCapacityFrames = capacityBytes / frameBytes
         startThresholdBytes = MediaAudioBuffer.startBytesFor(plan.startBytes, capacityBytes, PREBUFFER_WRITE_CHUNK_BYTES)
+        val trackLatency = runCatching { built.javaClass.getMethod("getLatency").invoke(built) }.getOrDefault(-1)
         report("Audio: ready audioType=${format.audioType} codec=${format.codec} " +
             "rate=${format.sampleRate} channels=${format.channels} " +
             "route=$routeLabel " +
-            "bufferMs=${capacityBytes * 1000L / bytesPerSecond} startMs=${startThresholdBytes * 1000L / bytesPerSecond}")
+            "bufferMs=${capacityBytes * 1000L / bytesPerSecond} startMs=${startThresholdBytes * 1000L / bytesPerSecond} " +
+            "plannedBufferMs=${mediaBufferMillis} actualCapacityFrames=${runCatching { built.bufferSizeInFrames }.getOrDefault(-1)} " +
+            "actualBufferMs=${runCatching { built.bufferSizeInFrames * 1000L / format.sampleRate }.getOrDefault(-1L)} " +
+            "latencyMs=$trackLatency")
         Log.i(
             TAG,
             "audio track prepared type=${format.payloadType} audioType=${format.audioType} " +
@@ -1048,6 +1098,18 @@ private class AudioRenderer(
             .array()
 
     private fun handle(packet: AudioPacket) {
+        val now = System.nanoTime()
+        val queueWaitMs = (now - packet.submitNs) / 1_000_000L
+        if (queueWaitMs > queueWaitMaxMs) queueWaitMaxMs = queueWaitMs
+        if (queueWaitMs >= QUEUE_WAIT_LOG_MS && now - lastQueueWaitLogNs >= 200_000_000L) {
+            lastQueueWaitLogNs = now
+            Log.i(
+                TAG,
+                "audio queue delay audioType=${format.audioType} waitMs=$queueWaitMs " +
+                    "queue=${queue.size} playing=$playbackStarted " +
+                    "uptimeMs=${(now - processStartNs) / 1_000_000L}",
+            )
+        }
         val rtp = packet.rtp
         val timestampUs = sampleTimestampUs(packet.sample)
         when (format.codec) {
@@ -1095,11 +1157,12 @@ private class AudioRenderer(
         val index = codec.dequeueInputBuffer(INPUT_TIMEOUT_US)
         if (index < 0) {
             inputDropped++
-            if (inputDropped == 1) {
+            if (inputDropped <= 5 || inputDropped % 25 == 0) {
                 Log.w(
                     TAG,
                     "audio decoder input unavailable codec=${format.codec} " +
-                        "queued=$inputQueued dropped=$inputDropped",
+                        "queued=$inputQueued dropped=$inputDropped queue=${queue.size} " +
+                        "uptimeMs=${(System.nanoTime() - processStartNs) / 1_000_000L}",
                 )
             }
             return
@@ -1186,8 +1249,36 @@ private class AudioRenderer(
                 minOf(length - written, PREBUFFER_WRITE_CHUNK_BYTES)
             }
             val writeStarted = System.nanoTime()
+            val cpuStarted = android.os.Debug.threadCpuTimeNanos()
+            val bufferFrames = runCatching { track.bufferSizeInFrames }.getOrDefault(-1)
+            val headBefore = runCatching { track.playbackHeadPosition.toLong() and 0xffff_ffffL }.getOrDefault(-1L)
+            val queuedBefore = if (headBefore >= 0) (totalWrittenFrames - headBefore).coerceAtLeast(0L) else -1L
             val count = track.write(data, offset + written, writeLength, AudioTrack.WRITE_BLOCKING)
-            maxWriteMs = maxOf(maxWriteMs, (System.nanoTime() - writeStarted) / 1_000_000L)
+            val writeEnded = System.nanoTime()
+            val cpuMs = (android.os.Debug.threadCpuTimeNanos() - cpuStarted) / 1_000_000L
+            val writeMs = (writeEnded - writeStarted) / 1_000_000L
+            maxWriteMs = maxOf(maxWriteMs, writeMs)
+            if (writeMs >= WRITE_STALL_LOG_MS) {
+                writeStallCount++
+                if (writeMs > writeStallMaxMs) writeStallMaxMs = writeMs
+                val headAfter = runCatching { track.playbackHeadPosition.toLong() and 0xffff_ffffL }.getOrDefault(-1L)
+                val wroteFrames = if (count > 0) count / frameBytes else 0
+                val queuedAfter = if (headAfter >= 0) {
+                    (totalWrittenFrames + wroteFrames - headAfter).coerceAtLeast(0L)
+                } else -1L
+                Log.i(
+                    TAG,
+                    "audio write block audioType=${format.audioType} writeMs=$writeMs cpuMs=$cpuMs " +
+                        "bytes=$writeLength wrote=$count writeFrames=$wroteFrames queue=${queue.size} " +
+                        "playing=$playbackStarted writtenTotal=$totalWrittenFrames " +
+                        "trackPlayState=${track.playState} bufferFrames=$bufferFrames " +
+                        "headBefore=$headBefore headAfter=$headAfter " +
+                        "queuedBefore=$queuedBefore queuedAfter=$queuedAfter " +
+                        "freeBefore=${if (bufferFrames > 0) bufferFrames - queuedBefore else -1} " +
+                        "freeAfter=${if (bufferFrames > 0) bufferFrames - queuedAfter else -1} " +
+                        "uptimeMs=${(System.nanoTime() - processStartNs) / 1_000_000L}",
+                )
+            }
             if (count < 0) {
                 writeErrorsThisWindow++
                 lastWriteErrorCode = count
@@ -1225,7 +1316,25 @@ private class AudioRenderer(
         val previousUnderruns = lastUnderrunCount
         val underrunSinceLastCheck = currentUnderruns != null && previousUnderruns != null &&
             currentUnderruns > previousUnderruns
-        if (underrunSinceLastCheck) underrunsThisWindow += currentUnderruns!! - previousUnderruns!!
+        if (underrunSinceLastCheck) {
+            val delta = currentUnderruns!! - previousUnderruns!!
+            underrunsThisWindow += delta
+            totalUnderruns += delta
+            val now = System.nanoTime()
+            val lastRx = lastArrivalNs.get()
+            val head = runCatching { track.playbackHeadPosition }.getOrNull()
+                ?.toLong()?.and(0xffff_ffffL)
+            val queuedFrames = head?.let { (totalWrittenFrames - it).coerceAtLeast(0L) }
+            Log.i(
+                TAG,
+                "audio UNDERRUN audioType=${format.audioType} delta=$delta total=$totalUnderruns " +
+                    "queue=${queue.size} playing=$playbackStarted " +
+                    "sinceRxMs=${if (lastRx == 0L) -1L else (now - lastRx) / 1_000_000L} " +
+                    "lastPcmWriteAgoMs=${(now - lastPcmWriteNs) / 1_000_000L} " +
+                    "writtenTotal=$totalWrittenFrames trackQueuedFrames=${queuedFrames ?: -1} " +
+                    "uptimeMs=${(now - processStartNs) / 1_000_000L}",
+            )
+        }
         if (currentUnderruns != null) lastUnderrunCount = currentUnderruns
         // Do not pause a playing MG4 track after an underrun. AudioTrack resumes as soon as the
         // next PCM block arrives; pausing here turned each short Wi-Fi loss into another full
@@ -1258,18 +1367,27 @@ private class AudioRenderer(
             "trackState=${currentTrack?.state ?: -1} playState=${currentTrack?.playState ?: -1} " +
             "sampleRate=${format.sampleRate} trackBufferFrames=$trackCapacityFrames " +
             "rx=${packetsReceived.getAndSet(0)} " +
-            "dropped=${packetsDropped.getAndSet(0)} underruns=$underrunsThisWindow queue=${queue.size} " +
+            "dropped=${packetsDropped.getAndSet(0)} underruns=$underrunsThisWindow totalUnderruns=$totalUnderruns " +
+            "queue=${queue.size} " +
             "playing=$playbackStarted maxGapMs=${maxArrivalGapMs.getAndSet(0)} " +
+            "rxGapsOverThreshold=$rxGapsOverThreshold rxGapOverThresholdMaxMs=$rxGapOverThresholdMaxMs " +
             "sinceRxMs=${if (lastRx == 0L) -1 else (now - lastRx) / 1_000_000L} maxWriteMs=$maxWriteMs " +
+            "writeStalls=$writeStallCount writeStallMaxMs=$writeStallMaxMs queueWaitMaxMs=$queueWaitMaxMs " +
             "writtenFrames=$writtenFramesThisWindow totalWrittenFrames=$totalWrittenFrames " +
             "playbackHeadFrames=${playbackHeadFrames ?: -1} playbackAdvanceFrames=${playbackAdvanceFrames ?: -1} " +
             "estimatedQueuedFrames=${queuedFrames ?: -1} writeErrors=$writeErrorsThisWindow " +
             "lastWriteError=${lastWriteErrorCode ?: "none"} zeroWrites=$zeroWritesThisWindow " +
             "partialWrites=$partialWritesThisWindow " +
-            "decoderDroppedTotal=$inputDropped outputBuffersTotal=$outputBuffers rebuffers=$rebufferCount ended=$force"
+            "decoderDroppedTotal=$inputDropped outputBuffersTotal=$outputBuffers rebuffers=$rebufferCount " +
+            "uptimeMs=${(now - processStartNs) / 1_000_000L} ended=$force"
         Log.i(STATS_TAG, line)
         report(line)
         maxWriteMs = 0L
+        rxGapsOverThreshold = 0
+        rxGapOverThresholdMaxMs = 0L
+        writeStallCount = 0
+        writeStallMaxMs = 0L
+        queueWaitMaxMs = 0L
         writtenFramesThisWindow = 0L
         writeErrorsThisWindow = 0
         lastWriteErrorCode = null
@@ -1302,6 +1420,14 @@ private class AudioRenderer(
 
     @Synchronized
     private fun release() {
+        val releaseHead = runCatching { track?.playbackHeadPosition?.toLong()?.and(0xffff_ffffL) }.getOrNull()
+        Log.i(
+            TAG,
+            "audio renderer releasing audioType=${format.audioType} queue=${queue.size} " +
+                "playing=$playbackStarted totalWrittenFrames=$totalWrittenFrames " +
+                "playbackHead=${releaseHead ?: -1} totalUnderruns=$totalUnderruns " +
+                "uptimeMs=${(System.nanoTime() - processStartNs) / 1_000_000L}",
+        )
         abandonAudioFocus()
         val codec = codec
         this.codec = null
@@ -1336,6 +1462,7 @@ private class AudioRenderer(
                 // Best effort.
             }
         }
+        Log.i(TAG, "audio renderer released audioType=${format.audioType}")
     }
 
     private companion object {
@@ -1353,5 +1480,8 @@ private class AudioRenderer(
         const val STATS_TAG = "DiPlay-AudioStats"
         const val STATS_WINDOW_NS = 5_000_000_000L
         const val DECODED_BUFFER_LOG_INTERVAL = 50
+        const val RX_GAP_LOG_MS = 80L
+        const val QUEUE_WAIT_LOG_MS = 250L
+        const val WRITE_STALL_LOG_MS = 80L
     }
 }

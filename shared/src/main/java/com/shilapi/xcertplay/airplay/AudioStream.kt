@@ -60,8 +60,29 @@ class AudioStream(
     private var nextSequence: Int? = null
     private var gapStartedNs = 0L
     private var lastResendStart = -1
+    private val resendRequests = AtomicInteger()
+    private val retransmitResponses = AtomicInteger()
+    private val retransmitDecryptFailures = AtomicInteger()
+    private var statDataPackets = 0L
+    private var statRetransmitPackets = 0L
+    private var statRetransmitLate = 0L
+    private var statLateOrDuplicate = 0L
+    private var statGapEvents = 0L
+    private var statGapMissing = 0L
+    private var statGapMax = 0
+    private var statSkippedPackets = 0L
+    private var statSkipEvents = 0L
+    private var statMaxHoldMs = 0L
+    private var statLastGap = "none"
+    private var statLastDeliveredNs = 0L
+    private var reorderStatsStartNs = System.nanoTime()
 
-    private data class DecodedPacket(val sequence: Int, val rtp: ByteArray, val sample: Int)
+    private data class DecodedPacket(
+        val sequence: Int,
+        val rtp: ByteArray,
+        val sample: Int,
+        val receivedNs: Long,
+    )
 
     fun listen(listener: Listener): Pair<Int, Int> {
         val data = bindAnyPort()
@@ -177,10 +198,15 @@ class AudioStream(
                     )
                 }
                 listener.onPacket(wire, rtp, sample, null)
-                deliverOrdered(DecodedPacket(sequence, rtp, sample), listener)
+                deliverOrdered(DecodedPacket(sequence, rtp, sample, System.nanoTime()), listener, viaRetransmit = false)
                 stats.processed()
             }
-        } finally { stats.flush(ended = true) }
+        } finally {
+            synchronized(reorderLock) {
+                logReorderStatsIfDue(System.nanoTime(), force = true)
+            }
+            stats.flush(ended = true)
+        }
     }
 
     private fun runControl(socket: DatagramSocket, listener: Listener) {
@@ -215,21 +241,69 @@ class AudioStream(
                 wire.copyOfRange(4, RTP_HEADER_LEN),
             )
         } catch (_: Exception) {
+            val failures = retransmitDecryptFailures.incrementAndGet()
+            if (failures <= 3L || failures % 50L == 0L) {
+                android.util.Log.w(
+                    TAG,
+                    "audio RX retransmit decrypt failed type=$streamType seq=$sequence failures=$failures",
+                )
+            }
             return
+        }
+        val responses = retransmitResponses.incrementAndGet()
+        if (responses <= 5L || responses % 50L == 0L) {
+            android.util.Log.i(
+                TAG,
+                "audio RX retransmit response type=$streamType seq=$sequence " +
+                    "bytes=${wire.size} responses=$responses",
+            )
         }
         val rtp = wire.copyOf(RTP_HEADER_LEN) + payload
         listener.onPacket(wire, rtp, sample, null)
-        deliverOrdered(DecodedPacket(sequence, rtp, sample), listener)
+        deliverOrdered(DecodedPacket(sequence, rtp, sample, System.nanoTime()), listener, viaRetransmit = true)
     }
 
-    private fun deliverOrdered(packet: DecodedPacket, listener: Listener) {
+    private fun deliverOrdered(
+        packet: DecodedPacket,
+        listener: Listener,
+        viaRetransmit: Boolean,
+    ) {
         val ready = ArrayList<DecodedPacket>()
         var resend: Pair<Int, Int>? = null
+        var gapLog: String? = null
+        var skipLog: String? = null
         synchronized(reorderLock) {
+            val now = System.nanoTime()
+            if (viaRetransmit) {
+                statRetransmitPackets++
+            } else {
+                statDataPackets++
+            }
             if (nextSequence == null) nextSequence = packet.sequence
             val expected = nextSequence ?: packet.sequence
             val distance = (packet.sequence - expected) and 0xffff
-            if (distance < 0x8000) pending.putIfAbsent(packet.sequence, packet)
+            if (distance < 0x8000) {
+                if (distance > 0 && pending.isEmpty()) {
+                    // First packet after a missing sequence range. Log one line per gap so it can
+                    // be correlated with renderer underruns and Wi-Fi/system events by timestamp.
+                    val missingMs = distance * 1024L * 1000L / 48000L
+                    val sinceDeliveredMs = if (statLastDeliveredNs == 0L) -1L
+                        else (now - statLastDeliveredNs) / 1_000_000L
+                    statGapEvents++
+                    statGapMissing += distance
+                    statGapMax = maxOf(statGapMax, distance)
+                    statLastGap = "expected=$expected received=${packet.sequence} " +
+                        "missing=$distance(~${missingMs}ms) viaRetransmit=$viaRetransmit"
+                    gapLog = "audio RX gap type=$streamType expected=$expected " +
+                        "received=${packet.sequence} missing=$distance approxMs=$missingMs " +
+                        "sinceLastDeliveredMs=$sinceDeliveredMs pending=${pending.size} " +
+                        "viaRetransmit=$viaRetransmit"
+                }
+                pending.putIfAbsent(packet.sequence, packet)
+            } else {
+                statLateOrDuplicate++
+                if (viaRetransmit) statRetransmitLate++
+            }
 
             while (true) {
                 val next = nextSequence ?: break
@@ -248,11 +322,21 @@ class AudioStream(
                     lastResendStart = missing
                     resend = missing to count
                 }
-                val now = System.nanoTime()
                 if (gapStartedNs == 0L) gapStartedNs = now
-                if (now - gapStartedNs >= REORDER_WAIT_NS || pending.size >= MAX_PENDING_PACKETS) {
+                val waitExceeded = now - gapStartedNs >= REORDER_WAIT_NS
+                val pendingFull = pending.size >= MAX_PENDING_PACKETS
+                if (waitExceeded || pendingFull) {
+                    val skipped = (nearest - missing) and 0xffff
+                    val heldMs = (now - gapStartedNs) / 1_000_000L
+                    val pendingBefore = pending.size
                     nextSequence = nearest
                     gapStartedNs = 0L
+                    lastResendStart = -1
+                    statSkippedPackets += skipped
+                    statSkipEvents++
+                    skipLog = "audio RX skip type=$streamType expected=$missing skipped=$skipped " +
+                        "heldMs=$heldMs pending=$pendingBefore reason=" +
+                        (if (pendingFull) "pending_full" else "timeout")
                     while (true) {
                         val next = nextSequence ?: break
                         val found = pending.remove(next) ?: break
@@ -261,7 +345,17 @@ class AudioStream(
                     }
                 }
             }
+
+            val completedNs = System.nanoTime()
+            for (item in ready) {
+                val holdMs = (completedNs - item.receivedNs) / 1_000_000L
+                if (holdMs > statMaxHoldMs) statMaxHoldMs = holdMs
+            }
+            if (ready.isNotEmpty()) statLastDeliveredNs = completedNs
+            logReorderStatsIfDue(completedNs)
         }
+        gapLog?.let { android.util.Log.i(TAG, it) }
+        skipLog?.let { android.util.Log.i(TAG, it) }
         resend?.let { requestResend(it.first, it.second) }
         ready.forEach { ordered ->
             if (!started) {
@@ -270,6 +364,31 @@ class AudioStream(
             }
             listener.onRtp(ordered.rtp, ordered.sample)
         }
+    }
+
+    private fun logReorderStatsIfDue(nowNs: Long, force: Boolean = false) {
+        if (!force && nowNs - reorderStatsStartNs < REORDER_STATS_NS) return
+        val line = "audio RX reorder stats type=$streamType dataPackets=$statDataPackets " +
+            "retransmitPackets=$statRetransmitPackets retransmitLate=$statRetransmitLate " +
+            "lateOrDuplicate=$statLateOrDuplicate gaps=$statGapEvents gapMissing=$statGapMissing " +
+            "gapMax=$statGapMax resendRequests=${resendRequests.getAndSet(0)} " +
+            "retransmitResponses=${retransmitResponses.getAndSet(0)} " +
+            "retransmitDecryptFailures=${retransmitDecryptFailures.getAndSet(0)} " +
+            "skippedPackets=$statSkippedPackets skipEvents=$statSkipEvents " +
+            "maxHoldMs=$statMaxHoldMs pending=${pending.size} lastGap=[$statLastGap]"
+        android.util.Log.i(TAG, line)
+        reorderStatsStartNs = nowNs
+        statDataPackets = 0L
+        statRetransmitPackets = 0L
+        statRetransmitLate = 0L
+        statLateOrDuplicate = 0L
+        statGapEvents = 0L
+        statGapMissing = 0L
+        statGapMax = 0
+        statSkippedPackets = 0L
+        statSkipEvents = 0L
+        statMaxHoldMs = 0L
+        statLastGap = "none"
     }
 
     private fun requestResend(firstMissing: Int, count: Int) {
@@ -282,7 +401,16 @@ class AudioStream(
             (firstMissing ushr 8).toByte(), firstMissing.toByte(),
             (count ushr 8).toByte(), count.toByte(),
         )
-        runCatching { socket.send(DatagramPacket(request, request.size, peer)) }
+        val sent = runCatching {
+            socket.send(DatagramPacket(request, request.size, peer))
+            true
+        }.getOrDefault(false)
+        val total = resendRequests.incrementAndGet()
+        android.util.Log.i(
+            TAG,
+            "audio RX resend request type=$streamType first=$firstMissing count=$count " +
+                "requestSeq=$requestSequence sent=$sent total=$total",
+        )
     }
 
     private fun bindAnyPort(): DatagramSocket {
@@ -318,6 +446,7 @@ class AudioStream(
         const val MAX_RESEND_PACKETS = 128
         const val MAX_PENDING_PACKETS = 32
         const val REORDER_WAIT_NS = 300_000_000L
+        const val REORDER_STATS_NS = 5_000_000_000L
     }
 }
 

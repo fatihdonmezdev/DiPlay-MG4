@@ -51,6 +51,7 @@ import kotlin.math.roundToInt
 class DiPlayActivity : ComponentActivity() {
     private val handler = Handler(Looper.getMainLooper())
     private var page = "home"
+    private var setupStep = 1
     private var pendingCarHotspotSetup = false
     private var setupError: String? = null
     private var status: TextView? = null
@@ -98,6 +99,12 @@ class DiPlayActivity : ComponentActivity() {
         languagePreferenceAtCreate = AppLocale.preference(this)
         com.shilapi.xcertplay.vehicle.VehicleIntegration.onAppOpened(applicationContext)
         CarHotspotController.enable(applicationContext)
+        handler.postDelayed({
+            if (!isFinishing && !isDestroyed && carHotspotOff()) {
+                android.util.Log.i("DiPlaySetup", "Retrying car hotspot enable after 60s")
+                CarHotspotController.enable(applicationContext)
+            }
+        }, 60_000L)
         WindowCompat.setDecorFitsSystemWindows(window, true)
         window.statusBarColor = BG; window.navigationBarColor = BG
         WindowInsetsControllerCompat(window, window.decorView).apply {
@@ -109,14 +116,20 @@ class DiPlayActivity : ComponentActivity() {
             getString(R.string.setup_error_auth)
         }
         pendingCarHotspotSetup = savedInstanceState?.getBoolean("pending_car_hotspot") ?: false
-        page = savedInstanceState?.getString("page") ?: intent.getStringExtra("page") ?: "home"
+        setupStep = savedInstanceState?.getInt("setup_step") ?: 1
+        val setupCompleted = getSharedPreferences("diplay", Context.MODE_PRIVATE)
+            .getBoolean("setup_completed", false)
+        page = savedInstanceState?.getString("page")
+            ?: intent.getStringExtra("page")
+            ?: if (setupCompleted) "home" else "connection"
         render()
         CrashRecorder.consume(this)?.let { showCrashReport(it) }
         handleWirelessRecovery()
         checkForOtaOnStartup()
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (page != "home") { page = "home"; render() }
+                if (page == "connection" && setupStep > 1) { setupStep -= 1; render() }
+                else if (page != "home") { page = "home"; render() }
                 else { isEnabled = false; onBackPressedDispatcher.onBackPressed(); isEnabled = true }
             }
         })
@@ -151,7 +164,7 @@ class DiPlayActivity : ComponentActivity() {
             else handler.postDelayed({ openConnectedCarPlayFromLauncher() }, HOTSPOT_START_DELAY_MS)
         }
     }
-    override fun onSaveInstanceState(outState: Bundle) { outState.putString("page", page); outState.putBoolean("pending_car_hotspot", pendingCarHotspotSetup); super.onSaveInstanceState(outState) }
+    override fun onSaveInstanceState(outState: Bundle) { outState.putString("page", page); outState.putInt("setup_step", setupStep); outState.putBoolean("pending_car_hotspot", pendingCarHotspotSetup); super.onSaveInstanceState(outState) }
     override fun onConfigurationChanged(newConfig: Configuration) { super.onConfigurationChanged(newConfig); render() }
     override fun onResume() {
         super.onResume()
@@ -225,9 +238,9 @@ class DiPlayActivity : ComponentActivity() {
         }
         card.addView(connectButton, matchButton())
         val connectionHint = when (AirPlayPersistence.loadWirelessHotspotMode(this)) {
-            WirelessHotspotMode.MANUAL -> getString(R.string.hotspot_hint_manual)
-            WirelessHotspotMode.LOCAL_ONLY_HOTSPOT -> getString(R.string.hotspot_hint_local)
-            else -> getString(R.string.hotspot_hint_p2p)
+            WirelessHotspotMode.MANUAL -> getString(R.string.wifi_only_hotspot_hint_manual)
+            WirelessHotspotMode.LOCAL_ONLY_HOTSPOT -> getString(R.string.wifi_only_hotspot_hint_local)
+            else -> getString(R.string.wifi_only_hotspot_hint_p2p)
         }
         card.addView(label(connectionHint, 15, MUTED).apply { setPadding(0, dp(14), 0, 0) })
         card.addView(button(getString(R.string.start_car_hotspot), false) { triggerCarHotspot() }, matchButton(10, 56))
@@ -235,7 +248,6 @@ class DiPlayActivity : ComponentActivity() {
             card.addView(label(getString(R.string.msg_car_hotspot_off, AirPlayPersistence.loadManualHotspotSsid(this)), 15, WARNING).apply { setPadding(0, dp(14), 0, 0) })
             card.addView(button(getString(R.string.open_car_hotspot_settings), false) { openCarWifiSettings() }, matchButton(10, 56))
         }
-        card.addView(button(getString(R.string.choose_iphone), false) { choosePhone() }, matchButton(16, 56))
         disconnectButton = button(getString(R.string.disconnect), false) {
             disconnectButton?.isEnabled = false
             CarPlayBackgroundSession.stop { runOnUiThread { refreshStatus() } }
@@ -299,9 +311,8 @@ class DiPlayActivity : ComponentActivity() {
             card.addView(label(destination + getString(R.string.nothing_is_sent_automatically_protocol_payloads_and_creden), 14, MUTED).apply { setPadding(0, dp(12), 0, 0) })
         }
         section(content, getString(R.string.automatic_connection), R.drawable.ic_dp_automation) { card ->
-            toggle(card, getString(R.string.connect_when_diplay_opens), getString(R.string.use_your_last_connection_type_and_selected_iphone), DiPlayPreferences.autoConnect(this)) { DiPlayPreferences.saveAutoConnect(this, it) }
+            toggle(card, getString(R.string.connect_when_diplay_opens), getString(R.string.wifi_only_auto_connect_desc), DiPlayPreferences.autoConnect(this)) { DiPlayPreferences.saveAutoConnect(this, it) }
             toggle(card, getString(R.string.open_after_the_car_starts), getString(R.string.availability_depends_on_your_head_unit_s_startup_settings), AirPlayPersistence.loadAutoStartOnBoot(this)) { AirPlayPersistence.saveAutoStartOnBoot(this, it) }
-            card.addView(button("${getString(R.string.choose_iphone_prefix)}${DiPlayPreferences.phoneName(this)}", false) { choosePhone() }, matchButton(12, 60))
         }
         section(content, getString(R.string.display_and_performance), R.drawable.ic_dp_display) { card ->
             carPlaySizeControl(card)
@@ -687,24 +698,162 @@ class DiPlayActivity : ComponentActivity() {
         openSystem(wifi)
     }
 
+    private fun markSetupCompleted() {
+        getSharedPreferences("diplay", Context.MODE_PRIVATE).edit()
+            .putBoolean("setup_completed", true).apply()
+    }
+
     private fun connectionSetup(content: LinearLayout) {
-        content.addView(label(getString(R.string.connection_setup), 34, TEXT, true))
-        content.addView(label(getString(R.string.set_up_once_your_details_stay_saved_for_the_next_drive_cha), 17, MUTED).apply { setPadding(0, dp(8), 0, dp(24)) })
-        section(content, getString(R.string.s_1_choose_your_connection)) { card -> wirelessLinkControls(card) }
-        section(content, getString(R.string.s_2_pair_your_iphone)) { card ->
-            card.addView(label(getString(R.string.keep_bluetooth_and_wi_fi_on_your_iphone_pair_with_the_car), 16, MUTED))
-            card.addView(button("${getString(R.string.choose_iphone_prefix)}${DiPlayPreferences.phoneName(this)}", false) { choosePhone() }, matchButton(12, 60))
-            card.addView(button(getString(R.string.review_app_permissions), false) {
-                openSystem(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
-            }, matchButton(12, 60))
+        val totalSteps = 4
+        val step = setupStep.coerceIn(1, totalSteps)
+        setupStep = step
+        val mode = if (pendingCarHotspotSetup) WirelessHotspotMode.MANUAL else AirPlayPersistence.loadWirelessHotspotMode(this)
+        val currentLang = AppLocale.preference(this)
+
+        // Progress indicator
+        content.addView(label(getString(R.string.setup_step_of, step, totalSteps), 13, ACCENT, true).apply {
+            letterSpacing = .12f
+        })
+        val barRow = row().apply { setPadding(0, dp(8), 0, dp(20)) }
+        for (i in 1..totalSteps) {
+            val bar = View(this).apply {
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(4).toFloat()
+                    setColor(if (i <= step) ACCENT else Color.parseColor("#33FFFFFF"))
+                }
+            }
+            barRow.addView(bar, LinearLayout.LayoutParams(0, dp(6), 1f).apply {
+                if (i > 1) marginStart = dp(8)
+            })
         }
-        section(content, getString(R.string.s_3_connect)) { card ->
-            card.addView(label(getString(R.string.return_from_car_settings_to_diplay_then_connect_accept_the), 16, MUTED))
-            card.addView(button(getString(R.string.connect_phone), true) { connect(true) }, matchButton(12, 60))
-        }
-        section(content, getString(R.string.prefer_a_cable)) { card ->
-            card.addView(label(getString(R.string.use_a_usb_data_cable_and_the_car_s_usb_data_port_unlock_yo), 16, MUTED))
-            card.addView(button(getString(R.string.connect_with_usb), false) { connect(false) }, matchButton(12, 60))
+        content.addView(barRow)
+
+        when (step) {
+            1 -> {
+                content.addView(label(getString(R.string.setup_title_language), 34, TEXT, true))
+                content.addView(label(getString(R.string.setup_subtitle_language), 17, MUTED).apply { setPadding(0, dp(8), 0, dp(24)) })
+                val langCard = card()
+                val languages = listOf(AppLocale.ENGLISH to getString(R.string.setup_lang_en), AppLocale.TURKISH to getString(R.string.setup_lang_tr))
+                languages.forEachIndexed { index, (code, title) ->
+                    val selected = currentLang == code || (currentLang !in AppLocale.SETUP_LANGUAGES && code == AppLocale.ENGLISH)
+                    langCard.addView(button("${if (selected) "✓  " else ""}$title", selected) {
+                        if (code != AppLocale.preference(this)) {
+                            AppLocale.save(this, code)
+                            if (Build.VERSION.SDK_INT < 33) recreate()
+                        } else {
+                            render()
+                        }
+                    }, matchButton(if (index == 0) 0 else 12, 68))
+                }
+                content.addView(langCard)
+                content.addView(space(20))
+                content.addView(button(getString(R.string.setup_next), true) {
+                    if (AppLocale.preference(this) !in AppLocale.SETUP_LANGUAGES) {
+                        AppLocale.save(this, AppLocale.ENGLISH)
+                    }
+                    setupStep = 2
+                    render()
+                }, matchButton(0, 64))
+            }
+            2 -> {
+                content.addView(label(getString(R.string.setup_title_connection), 34, TEXT, true))
+                content.addView(label(getString(R.string.setup_subtitle_connection), 17, MUTED).apply { setPadding(0, dp(8), 0, dp(24)) })
+                val card = card()
+                val modes = listOf(WirelessHotspotMode.MANUAL, WirelessHotspotMode.WIFI_P2P)
+                val titles = listOf(getString(R.string.built_in_car_hotspot), getString(R.string.wifi_direct))
+                val descriptions = listOf(
+                    getString(R.string.hotspot_mode_manual_desc),
+                    getString(R.string.hotspot_mode_p2p_desc)
+                )
+                modes.forEachIndexed { index, candidate ->
+                    card.addView(button("${if (mode == candidate) "✓  " else ""}${titles[index]}", mode == candidate) {
+                        if (candidate == WirelessHotspotMode.MANUAL) {
+                            pendingCarHotspotSetup = true
+                            render()
+                        } else {
+                            pendingCarHotspotSetup = false
+                            applyWirelessLink(candidate)
+                        }
+                    }, matchButton(if (index == 0) 0 else 12, 64))
+                    card.addView(label(descriptions[index], 15, MUTED).apply { setPadding(0, dp(6), 0, dp(12)) })
+                }
+                content.addView(card)
+                content.addView(space(20))
+                val nav = row()
+                nav.addView(button(getString(R.string.setup_back), false) { setupStep = 1; render() }, LinearLayout.LayoutParams(0, dp(60), 1f))
+                nav.addView(space(12), LinearLayout.LayoutParams(dp(12), 1))
+                nav.addView(button(getString(R.string.setup_next), true) { setupStep = 3; render() }, LinearLayout.LayoutParams(0, dp(60), 1f))
+                content.addView(nav)
+            }
+            3 -> {
+                content.addView(label(getString(R.string.setup_title_hotspot), 34, TEXT, true))
+                val subtitle = if (mode == WirelessHotspotMode.MANUAL) R.string.setup_subtitle_hotspot_manual else R.string.setup_subtitle_hotspot_p2p
+                content.addView(label(getString(subtitle), 17, MUTED).apply { setPadding(0, dp(8), 0, dp(24)) })
+                val card = card()
+                if (mode == WirelessHotspotMode.MANUAL) {
+                    card.addView(label(getString(R.string.wifi_only_hotspot_setup_steps), 16, MUTED).apply { setPadding(0, 0, 0, dp(16)) })
+                    card.addView(button(getString(R.string.open_car_hotspot_settings), false) { openCarWifiSettings() }, matchButton(0, 60))
+                    card.addView(button(
+                        if (pendingCarHotspotSetup || storedSsid().isBlank()) getString(R.string.save_hotspot_details_and_use_this_mode)
+                        else "${getString(R.string.edit_saved_hotspot_prefix)}${storedSsid()}",
+                        false
+                    ) {
+                        askHotspotCredentials { ssid, password ->
+                            saveHotspotCredentials(ssid, password)
+                            pendingCarHotspotSetup = false
+                            applyWirelessLink(WirelessHotspotMode.MANUAL)
+                        }
+                    }, matchButton(12, 60))
+                    val savedText = when {
+                        pendingCarHotspotSetup || storedSsid().isBlank() -> getString(R.string.setup_hotspot_not_saved)
+                        carHotspotOff() -> getString(R.string.hotspot_details_off)
+                        else -> getString(R.string.hotspot_details_saved)
+                    }
+                    card.addView(label(savedText, 15, if (pendingCarHotspotSetup || storedSsid().isBlank() || carHotspotOff()) WARNING else MUTED).apply {
+                        setPadding(0, dp(12), 0, 0)
+                    })
+                } else {
+                    card.addView(label(getString(R.string.turn_the_car_s_wi_fi_switch_on_allow_location_nearby_devic), 16, MUTED))
+                    card.addView(button(getString(R.string.open_car_wi_fi_settings), false) { openCarClientWifiSettings() }, matchButton(12, 60))
+                }
+                card.addView(button(getString(R.string.review_app_permissions), false) {
+                    openSystem(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+                }, matchButton(12, 60))
+                content.addView(card)
+                content.addView(space(20))
+                val nav = row()
+                nav.addView(button(getString(R.string.setup_back), false) { setupStep = 2; render() }, LinearLayout.LayoutParams(0, dp(60), 1f))
+                nav.addView(space(12), LinearLayout.LayoutParams(dp(12), 1))
+                nav.addView(button(getString(R.string.setup_next), true) { setupStep = 4; render() }, LinearLayout.LayoutParams(0, dp(60), 1f))
+                content.addView(nav)
+            }
+            else -> {
+                content.addView(label(getString(R.string.setup_title_connect), 34, TEXT, true))
+                content.addView(label(getString(R.string.setup_subtitle_connect), 17, MUTED).apply { setPadding(0, dp(8), 0, dp(24)) })
+                val card = card()
+                val methodLabel = if (mode == WirelessHotspotMode.MANUAL) getString(R.string.built_in_car_hotspot) else getString(R.string.wifi_direct)
+                val hotspotLabel = if (mode == WirelessHotspotMode.MANUAL) {
+                    storedSsid().ifBlank { getString(R.string.setup_hotspot_not_saved) }
+                } else {
+                    getString(R.string.wifi_direct)
+                }
+                card.addView(label("${getString(R.string.setup_summary_language)}: ${AppLocale.displayName(this, currentLang)}", 17, TEXT).apply { setPadding(0, 0, 0, dp(10)) })
+                card.addView(label("${getString(R.string.setup_summary_method)}: $methodLabel", 17, TEXT).apply { setPadding(0, 0, 0, dp(10)) })
+                card.addView(label("${getString(R.string.setup_summary_hotspot)}: $hotspotLabel", 17, TEXT).apply { setPadding(0, 0, 0, dp(18)) })
+                card.addView(button(getString(R.string.connect_phone), true) {
+                    markSetupCompleted()
+                    page = "home"
+                    connect(true)
+                }, matchButton(0, 64))
+                card.addView(button(getString(R.string.setup_skip_to_home), false) {
+                    markSetupCompleted()
+                    page = "home"
+                    render()
+                }, matchButton(12, 60))
+                content.addView(card)
+                content.addView(space(20))
+                content.addView(button(getString(R.string.setup_back), false) { setupStep = 3; render() }, matchButton(0, 60))
+            }
         }
     }
 
@@ -737,7 +886,7 @@ class DiPlayActivity : ComponentActivity() {
         }
         if (mode == WirelessHotspotMode.MANUAL) {
             parent.addView(label(getString(R.string.hotspot_setup), 22, TEXT, true))
-            parent.addView(label(getString(R.string.s_1_open_car_hotspot_settings_turn_the_hotspot_on_and_sele), 16, MUTED).apply { setPadding(0, dp(8), 0, dp(12)) })
+            parent.addView(label(getString(R.string.wifi_only_hotspot_setup_steps), 16, MUTED).apply { setPadding(0, dp(8), 0, dp(12)) })
             parent.addView(button(getString(R.string.open_car_hotspot_settings), false) { openCarWifiSettings() }, matchButton(0, 60))
             parent.addView(button(if (pendingCarHotspotSetup) getString(R.string.save_hotspot_details_and_use_this_mode) else "${getString(R.string.edit_saved_hotspot_prefix)}${storedSsid()}", false) {
                 askHotspotCredentials { ssid, password ->
@@ -1103,9 +1252,6 @@ class DiPlayActivity : ComponentActivity() {
             return
         }
         if (wireless && carHotspotOff()) { carHotspotOffDialog(); return }
-        if (wireless && DiPlayPreferences.phoneAddress(this) == null) {
-            pendingWireless = true; choosePhone(); return
-        }
         val preferences = getSharedPreferences("diplay", MODE_PRIVATE)
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED && !preferences.getBoolean("notification_asked", false)) {
             preferences.edit().putBoolean("notification_asked", true).apply()
@@ -1124,15 +1270,18 @@ class DiPlayActivity : ComponentActivity() {
         startActivity(Intent(this, CarPlayHostActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT))
     }
 
-    /** Launcher opens skip the setup UI when an existing or Bluetooth-ready session is available. */
+    /** Launcher opens skip the home screen when a session exists or wireless setup is ready. */
     private fun openConnectedCarPlayFromLauncher(): Boolean {
         if (setupError != null) return false
         if (CarPlayBackgroundSession.hasSession()) {
             openProjection()
             return true
         }
-        val phoneAddress = DiPlayPreferences.phoneAddress(this) ?: return false
-        if (DiPlayBluetooth.isConnected(this, phoneAddress) != true) return false
+        if (pendingCarHotspotSetup) return false
+        if (AirPlayPersistence.loadWirelessHotspotMode(this) == WirelessHotspotMode.MANUAL &&
+            hotspotError(storedSsid(), storedPassword()) != null) {
+            return false
+        }
         connect(wireless = true)
         return true
     }
@@ -1171,7 +1320,7 @@ class DiPlayActivity : ComponentActivity() {
 
     private fun wirelessHelp() {
         AlertDialog.Builder(this).setTitle(getString(R.string.wireless_connection_help))
-            .setMessage(getString(R.string.pair_your_iphone_with_the_car_s_bluetooth_keep_wi_fi_on_an))
+            .setMessage(getString(R.string.wifi_only_help))
             .setPositiveButton(getString(R.string.got_it), null)
             .setNeutralButton(getString(R.string.reset_carplay_wi_fi)) { _, _ ->
                 confirmWirelessReset()
@@ -1229,10 +1378,7 @@ class DiPlayActivity : ComponentActivity() {
             setupError != null -> getString(R.string.setup_needs_attention)
             CarPlayBackgroundSession.active -> getString(R.string.carplay_connected)
             running -> getString(R.string.connecting_to_your_iphone)
-            DiPlayPreferences.phoneAddress(this)?.let { DiPlayBluetooth.isConnected(this, it) } == false ->
-                getString(R.string.iphone_bluetooth_not_connected)
-            DiPlayPreferences.phoneAddress(this) != null -> "${getString(R.string.status_ready_for_prefix)}${DiPlayPreferences.phoneName(this)}"
-            else -> getString(R.string.ready_when_you_are)
+            else -> getString(R.string.wifi_only_status_ready)
         }
         if (lastRunning != running) {
             connectButton?.text = if (running) getString(R.string.open_carplay) else getString(R.string.connect_phone)

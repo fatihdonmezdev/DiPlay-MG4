@@ -15,12 +15,14 @@ import java.util.Locale
 object AppLocale {
     const val SYSTEM = "system"
     const val ENGLISH = "en"
+    const val TURKISH = "tr"
     const val SIMPLIFIED_CHINESE = "zh"
     const val ARABIC = "ar"
     const val RUSSIAN = "ru"
     const val SPANISH = "es"
 
-    val ALL = listOf(SYSTEM, ENGLISH, SIMPLIFIED_CHINESE, ARABIC, RUSSIAN, SPANISH)
+    val ALL = listOf(ENGLISH, TURKISH, SYSTEM, SIMPLIFIED_CHINESE, ARABIC, RUSSIAN, SPANISH)
+    val SETUP_LANGUAGES = listOf(ENGLISH, TURKISH)
 
     private const val PREFS = "diplay"
     private const val KEY_LANGUAGE = "app_language"
@@ -30,10 +32,10 @@ object AppLocale {
     fun preference(context: Context): String {
         if (Build.VERSION.SDK_INT >= 33) {
             val locales = context.getSystemService(LocaleManager::class.java).applicationLocales
-            return if (locales.isEmpty) SYSTEM else locales[0].language
+            return if (locales.isEmpty) ENGLISH else locales[0].language
         }
         return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString(KEY_LANGUAGE, SYSTEM)?.takeIf { it in ALL } ?: SYSTEM
+            .getString(KEY_LANGUAGE, ENGLISH)?.takeIf { it in ALL } ?: ENGLISH
     }
 
     fun save(context: Context, language: String) {
@@ -95,6 +97,7 @@ object AppLocale {
     fun displayName(context: Context, language: String): String = when (language) {
         SYSTEM -> context.getString(R.string.language_system_default)
         ENGLISH -> "English"
+        TURKISH -> "Türkçe"
         SIMPLIFIED_CHINESE -> "简体中文"
         ARABIC -> "العربية"
         RUSSIAN -> "Русский"
@@ -104,6 +107,7 @@ object AppLocale {
 
     private fun locale(language: String): Locale? = when (language) {
         ENGLISH -> Locale.ENGLISH
+        TURKISH -> Locale("tr")
         SIMPLIFIED_CHINESE -> Locale.SIMPLIFIED_CHINESE
         ARABIC -> Locale("ar")
         RUSSIAN -> Locale("ru")
