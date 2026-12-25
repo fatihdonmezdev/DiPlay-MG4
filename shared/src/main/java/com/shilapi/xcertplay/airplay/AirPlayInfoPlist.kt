@@ -137,9 +137,7 @@ object AirPlayInfoPlist {
         val opus = 0x70000000
         val aacLc = if (is48) 0x800000 else 0x400000
         val pcmInput = if (microphone) pcmMono else null
-        // Android 9 head units have no OPUS MediaCodec encoder, so only advertise PCM voice
-        // input. If OPUS is offered the iPhone selects it and the microphone uplink cannot start.
-        val wirelessInput = if (microphone) pcmMono else null
+        val wirelessInput = if (microphone) pcmMono or opus else null
 
         return listOf(
             format(100, "compatibility", pcm, pcmInput),
