@@ -178,6 +178,19 @@ object AirPlayPersistence {
             .apply()
     }
 
+    /**
+     * True when this install already carries setup state from an earlier version (pairing
+     * records, a chosen hotspot mode, or saved hotspot details). Used to migrate installs that
+     * were updated over the air so first-run onboarding is not repeated.
+     */
+    fun hasExistingSetup(context: Context): Boolean {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        return prefs.contains(KEY_IDENT_PRIVATE) ||
+            prefs.contains(KEY_PAIRING_ID) ||
+            prefs.contains(KEY_WIRELESS_HOTSPOT_MODE) ||
+            prefs.contains(KEY_MANUAL_HOTSPOT_SSID)
+    }
+
     fun loadWirelessEnabled(context: Context): Boolean =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getBoolean(KEY_WIRELESS_ENABLED, true)

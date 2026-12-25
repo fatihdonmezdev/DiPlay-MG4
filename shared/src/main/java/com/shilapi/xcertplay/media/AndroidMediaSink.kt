@@ -2,6 +2,7 @@ package com.shilapi.xcertplay.media
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioFormat as AndroidAudioFormat
 import android.media.AudioManager
@@ -155,6 +156,7 @@ class AndroidMediaSink(
     private val onMediaAudioChanged: (Boolean) -> Unit = {},
 ) : MediaSink {
     private val appContext = context?.applicationContext
+    private val audioManager = appContext?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     private val audioFocusCoordinator = AudioFocusCoordinator(
         appContext,
         audioFocusEnabled,
@@ -169,6 +171,9 @@ class AndroidMediaSink(
     private val mediaAudioTypes = mutableSetOf<AudioStreamId>()
     private val audioRenderers = ConcurrentHashMap<AudioStreamId, AudioRenderer>()
     private val microphoneUplinks = ConcurrentHashMap<AudioStreamId, MicrophoneUplink>()
+    private val microphoneRouteLock = Any()
+    private var microphoneRouteSavedMode: Int? = null
+    @Volatile private var microphoneRouteActive = false
     private val pendingVideoCodec = ConcurrentHashMap<Int, VideoCodec>()
     private val videoRecoveryHandlers = ConcurrentHashMap<Int, () -> Unit>()
     private val videoDiagnosticHandlers = ConcurrentHashMap<Int, (String) -> Unit>()
@@ -271,12 +276,61 @@ class AndroidMediaSink(
     }
 
     override fun onMicrophoneStarted(id: AudioStreamId, config: MicrophoneConfig) {
-        val uplink = microphoneUplinks.computeIfAbsent(id) { MicrophoneUplink(config) }
-        if (!uplink.start()) microphoneUplinks.remove(id, uplink)
+        activateMicrophoneRoute()
+        val preferred = builtInMicDevice()
+        val uplink = microphoneUplinks.computeIfAbsent(id) { MicrophoneUplink(config, preferred) }
+        if (!uplink.start()) {
+            microphoneUplinks.remove(id, uplink)
+            if (microphoneUplinks.isEmpty()) deactivateMicrophoneRoute()
+        }
     }
 
     override fun onMicrophoneStopped(id: AudioStreamId) {
         microphoneUplinks.remove(id)?.close()
+        if (microphoneUplinks.isEmpty()) deactivateMicrophoneRoute()
+    }
+
+    private fun builtInMicDevice(): AudioDeviceInfo? = runCatching {
+        audioManager?.getDevices(AudioManager.GET_DEVICES_INPUTS)
+            ?.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }
+    }.getOrNull()
+
+    /**
+     * MG4's factory CarPlay service keeps the audio mode on MODE_IN_CALL while a phone/Siri
+     * microphone stream is active and un-mutes the microphone; without it the head unit routes
+     * capture to the Bluetooth call path and the uplink stays silent while Bluetooth is connected.
+     */
+    private fun activateMicrophoneRoute() {
+        val manager = audioManager ?: return
+        synchronized(microphoneRouteLock) {
+            if (microphoneRouteActive) return
+            val previous = manager.mode
+            val unmuted = runCatching { manager.setMicrophoneMute(false); manager.isMicrophoneMute }.getOrNull()
+            val modeResult = runCatching { manager.setMode(AudioManager.MODE_IN_CALL) }
+                .recoverCatching { manager.setMode(AudioManager.MODE_IN_COMMUNICATION) }
+            if (modeResult.isSuccess) {
+                microphoneRouteSavedMode = previous
+                microphoneRouteActive = true
+                onAudioDiagnostic(
+                    "Audio: microphone route prevMode=$previous mode=${manager.mode} " +
+                        "micMuted=$unmuted input=${builtInMicDevice()?.productName}",
+                )
+            } else {
+                onAudioDiagnostic("Audio: microphone route failed ${modeResult.exceptionOrNull()?.javaClass?.simpleName}")
+            }
+        }
+    }
+
+    private fun deactivateMicrophoneRoute() {
+        val manager = audioManager ?: return
+        synchronized(microphoneRouteLock) {
+            if (!microphoneRouteActive) return
+            val restore = microphoneRouteSavedMode ?: AudioManager.MODE_NORMAL
+            runCatching { manager.setMode(restore) }
+                .onSuccess { onAudioDiagnostic("Audio: microphone route restored mode=$restore") }
+             microphoneRouteSavedMode = null
+            microphoneRouteActive = false
+        }
     }
 
     fun close() {
@@ -297,6 +351,7 @@ class AndroidMediaSink(
         if (hadMedia) onMediaAudioChanged(false)
         microphoneUplinks.values.forEach(MicrophoneUplink::close)
         microphoneUplinks.clear()
+        deactivateMicrophoneRoute()
     }
 
     private fun videoDecoder(type: Int): VideoDecoder =

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="carapp_hw_status_title">xcertplay donanım durumu</string>
+    <string name="carapp_hw_not_configured">Donanım aktarımı yapılandırılmadı. Kart I2C için /dev/i2c-N yolu ve OS/SELinux izni gerekir; CH341 için dağıtılmış VID/PID yapılandırması gerekir.</string>
+    <string name="connect_bluetooth_for_audio">Ses çalmak için Bluetooth’u bağlayın</string>
+</resources>

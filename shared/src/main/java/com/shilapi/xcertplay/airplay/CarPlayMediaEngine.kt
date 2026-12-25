@@ -148,6 +148,12 @@ class CarPlayMediaEngine(
         val latencyMs = (stream["audioLatencyMs"] as? Number)?.toInt() ?: 0
         val meta = AudioMeta(type, format, connectionId, latencyMs)
         val microphone = microphoneConfig(session, type, stream, format)
+        Log.i(
+            TAG,
+            "airplay audio microphone=${microphone != null} type=$type audioType=${format.audioType} " +
+                "dataPort=${(stream["dataPort"] as? Number)?.toInt() ?: 0} " +
+                "connectionId=${stream["streamConnectionID"] ?: 0} sharedSecret=${session.sharedSecret != null}",
+        )
         if (microphone != null) pendingMicrophone[streamKey] = microphone
 
         val capture = audioCaptureDirectory?.let { AudioPacketCapture(it, type) }
@@ -373,12 +379,37 @@ class CarPlayMediaEngine(
         stream: Map<String, Any?>,
         format: AudioFormat,
     ): MicrophoneConfig? {
-        if (!microphoneEnabled || type != STREAM_TYPE_MAIN_AUDIO) return null
-        if (format.audioType != "telephony" && format.audioType != "speechrecognition") return null
-        val port = (stream["dataPort"] as? Number)?.toInt() ?: return null
-        if (port !in 1..65535) return null
-        val host = session.remoteAddress ?: return null
-        val key = dataStreamKey(session, stream, DATASTREAM_INPUT_KEY) ?: return null
+        if (!microphoneEnabled) {
+            Log.i(TAG, "microphone config skipped reason=disabled type=$type")
+            return null
+        }
+        if (type != STREAM_TYPE_MAIN_AUDIO) {
+            Log.i(TAG, "microphone config skipped reason=streamType type=$type")
+            return null
+        }
+        if (format.audioType != "telephony" && format.audioType != "speechrecognition") {
+            Log.i(TAG, "microphone config skipped reason=audioType audioType=${format.audioType}")
+            return null
+        }
+        val port = (stream["dataPort"] as? Number)?.toInt()
+        if (port == null || port !in 1..65535) {
+            Log.i(TAG, "microphone config skipped reason=port port=$port")
+            return null
+        }
+        val host = session.remoteAddress
+        if (host == null) {
+            Log.i(TAG, "microphone config skipped reason=noRemoteHost")
+            return null
+        }
+        val key = dataStreamKey(session, stream, DATASTREAM_INPUT_KEY)
+        if (key == null) {
+            Log.i(
+                TAG,
+                "microphone config skipped reason=noInputKey sharedSecret=${session.sharedSecret != null} " +
+                    "connectionId=${stream["streamConnectionID"] ?: 0}",
+            )
+            return null
+        }
         val formatBits = (stream["audioFormat"] as? Number)?.toLong() ?: 0L
         val framesPerPacket = (stream["framesPerPacket"] as? Number)?.toInt() ?: 0
         val frameMillis = if (format.codec == AudioCodecKind.OPUS) {

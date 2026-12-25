@@ -59,4 +59,23 @@ internal object DiPlayPreferences {
     fun saveAutoConnect(context: Context, value: Boolean) {
         prefs(context).edit().putBoolean("auto_connect", value).apply()
     }
+
+    fun markSetupCompleted(context: Context) {
+        prefs(context).edit().putBoolean("setup_completed", true).apply()
+    }
+
+    /**
+     * Onboarding is a first-open-only flow. It runs once on a fresh install and the flag lives in
+     * local app data, which OTA updates preserve. Installs from builds that had no onboarding flag
+     * but already configured their phone or hotspot are migrated silently and never see it.
+     */
+    fun setupCompletedOrMigrate(context: Context): Boolean {
+        if (prefs(context).getBoolean("setup_completed", false)) return true
+        val alreadyConfigured = AirPlayPersistence.loadManualHotspotSsid(context).isNotBlank() ||
+            phoneAddress(context) != null ||
+            AirPlayPersistence.hasExistingSetup(context)
+        if (!alreadyConfigured) return false
+        markSetupCompleted(context)
+        return true
+    }
 }

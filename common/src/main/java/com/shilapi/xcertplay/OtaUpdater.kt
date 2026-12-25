@@ -15,6 +15,7 @@ import android.os.Looper
 import android.os.Process
 import android.util.Log
 import android.widget.Toast
+import com.shilapi.xcertplay.host.R
 import org.json.JSONArray
 import java.net.HttpURLConnection
 import java.net.URL
@@ -47,7 +48,7 @@ internal object OtaUpdater {
 
     fun downloadAndInstall(context: Context, release: Release, status: (String) -> Unit) {
         val dm = context.getSystemService(DownloadManager::class.java)
-            ?: return status("DownloadManager unavailable")
+            ?: return status(context.getString(R.string.ota_download_manager_unavailable))
         // Public Downloads, not the app's own directory: `pm install` runs inside
         // system_server, which SELinux forbids from reading app_data_file. Downloads is the
         // one place both we and the package manager can open. (Same path DiAuto-MG4 uses.)
@@ -55,13 +56,13 @@ internal object OtaUpdater {
         val target = prepareDownloadTarget(fileName)
         val request = DownloadManager.Request(Uri.parse(release.url))
             .setTitle("MG4CPlay ${release.version}")
-            .setDescription("Downloading update")
+            .setDescription(context.getString(R.string.ota_downloading_update))
             .setAllowedOverMetered(true)
             .setAllowedOverRoaming(true)
             .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
             .setDestinationUri(Uri.fromFile(target))
-        val id = runCatching { dm.enqueue(request) }.getOrElse { return status("Download failed: ${it.javaClass.simpleName}") }
-        status("Downloading ${release.version}…")
+        val id = runCatching { dm.enqueue(request) }.getOrElse { return status(context.getString(R.string.ota_download_failed, it.javaClass.simpleName)) }
+        status(context.getString(R.string.ota_downloading_version, release.version))
         poll(context, dm, id, release, target, status)
     }
 
@@ -84,13 +85,13 @@ internal object OtaUpdater {
                     val total = cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES))
                     if (total > 0 && downloaded >= 0) {
                         val percent = (downloaded * 100 / total).coerceIn(0, 100)
-                        status("Downloading… $percent% (${downloaded / 1_048_576} / ${total / 1_048_576} MB)")
+                        status(context.getString(R.string.ota_downloading_progress, percent, downloaded / 1_048_576, total / 1_048_576))
                     }
                     cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
                 }
                 when (state) {
                     DownloadManager.STATUS_SUCCESSFUL -> verifyAndInstall(context, release, apk, status)
-                    DownloadManager.STATUS_FAILED -> status("Download failed")
+                    DownloadManager.STATUS_FAILED -> status(context.getString(R.string.ota_download_failed_simple))
                     else -> main.postDelayed(this, 500)
                 }
             }
@@ -98,7 +99,7 @@ internal object OtaUpdater {
     }
 
     private fun verifyAndInstall(context: Context, release: Release, apk: java.io.File, status: (String) -> Unit) {
-        status("Verifying update…")
+        status(context.getString(R.string.ota_verifying))
         worker.execute {
             val result = runCatching {
                 check(apk.isFile) { "Downloaded APK missing" }
@@ -110,7 +111,7 @@ internal object OtaUpdater {
             main.post {
                 status(
                     result.fold(
-                        { "Update verified; installation started" },
+                        { context.getString(R.string.ota_verified_installing) },
                         { error ->
                             Log.w(TAG, "automatic install unavailable: ${error.message}")
                             offerManualInstall(context, apk)
@@ -145,13 +146,13 @@ internal object OtaUpdater {
         }
         Toast.makeText(
             context,
-            "Automatic install blocked. Tap ${apk.name} in Downloads to install.",
+            context.getString(R.string.ota_install_blocked_tap, apk.name),
             Toast.LENGTH_LONG,
         ).show()
         return if (opened) {
-            "Tap ${apk.name} in Downloads to finish the install."
+            context.getString(R.string.ota_install_blocked_tap, apk.name)
         } else {
-            "Downloaded to Downloads/${apk.name} — open it from the file manager to install."
+            context.getString(R.string.ota_downloaded_open_file_manager, apk.name)
         }
     }
 
@@ -215,7 +216,7 @@ internal object OtaUpdater {
                 installWithPm(apk)
                 Log.i(TAG, "pm install ok: ${apk.absolutePath} size=${apk.length()}")
                 apk.delete()
-                main.post { Toast.makeText(context, "MG4CPlay updated", Toast.LENGTH_LONG).show() }
+                main.post { Toast.makeText(context, context.getString(R.string.ota_updated), Toast.LENGTH_LONG).show() }
                 return
             } catch (t: Throwable) {
                 Log.w(TAG, "pm install failed, trying PackageInstaller session: ${t.message}")
@@ -302,6 +303,6 @@ class OtaInstallReceiver : BroadcastReceiver() {
             if (confirmation != null) context.startActivity(confirmation)
             return
         }
-        Toast.makeText(context, if (status == PackageInstaller.STATUS_SUCCESS) "MG4CPlay updated" else "Update install failed", Toast.LENGTH_LONG).show()
+        Toast.makeText(context, context.getString(if (status == PackageInstaller.STATUS_SUCCESS) R.string.ota_updated else R.string.ota_install_failed), Toast.LENGTH_LONG).show()
     }
 }

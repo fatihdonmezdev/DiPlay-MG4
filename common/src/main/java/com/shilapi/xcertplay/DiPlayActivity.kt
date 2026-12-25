@@ -18,6 +18,7 @@ import android.graphics.drawable.GradientDrawable
 import android.media.AudioFormat
 import android.media.AudioTrack
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -98,13 +99,7 @@ class DiPlayActivity : ComponentActivity() {
         CrashRecorder.install(this)
         languagePreferenceAtCreate = AppLocale.preference(this)
         com.shilapi.xcertplay.vehicle.VehicleIntegration.onAppOpened(applicationContext)
-        CarHotspotController.enable(applicationContext)
-        handler.postDelayed({
-            if (!isFinishing && !isDestroyed && carHotspotOff()) {
-                android.util.Log.i("DiPlaySetup", "Retrying car hotspot enable after 60s")
-                CarHotspotController.enable(applicationContext)
-            }
-        }, 60_000L)
+        startStartupRadioAssist()
         WindowCompat.setDecorFitsSystemWindows(window, true)
         window.statusBarColor = BG; window.navigationBarColor = BG
         WindowInsetsControllerCompat(window, window.decorView).apply {
@@ -117,8 +112,7 @@ class DiPlayActivity : ComponentActivity() {
         }
         pendingCarHotspotSetup = savedInstanceState?.getBoolean("pending_car_hotspot") ?: false
         setupStep = savedInstanceState?.getInt("setup_step") ?: 1
-        val setupCompleted = getSharedPreferences("diplay", Context.MODE_PRIVATE)
-            .getBoolean("setup_completed", false)
+        val setupCompleted = DiPlayPreferences.setupCompletedOrMigrate(this)
         page = savedInstanceState?.getString("page")
             ?: intent.getStringExtra("page")
             ?: if (setupCompleted) "home" else "connection"
@@ -129,7 +123,7 @@ class DiPlayActivity : ComponentActivity() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (page == "connection" && setupStep > 1) { setupStep -= 1; render() }
-                else if (page != "home") { page = "home"; render() }
+                else if (page != "home") { if (page == "connection") markSetupCompleted(); page = "home"; render() }
                 else { isEnabled = false; onBackPressedDispatcher.onBackPressed(); isEnabled = true }
             }
         })
@@ -144,19 +138,20 @@ class DiPlayActivity : ComponentActivity() {
         }
         val scroll = ScrollView(this).apply { addView(message) }
         AlertDialog.Builder(this)
-            .setTitle("Önceki çökme raporu")
+            .setTitle(getString(R.string.crash_report_title))
             .setView(scroll)
-            .setPositiveButton("Kopyala") { _, _ ->
+            .setPositiveButton(getString(R.string.crash_report_copy)) { _, _ ->
                 val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 clipboard.setPrimaryClip(ClipData.newPlainText("DiPlay crash", report))
-                Toast.makeText(this, "Crash raporu kopyalandı", Toast.LENGTH_LONG).show()
+                Toast.makeText(this, getString(R.string.crash_report_copied), Toast.LENGTH_LONG).show()
             }
-            .setNegativeButton("Kapat", null)
+            .setNegativeButton(getString(R.string.crash_report_close), null)
             .show()
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent); setIntent(intent)
+        if (intent.getStringExtra("page") == null && page == "connection") markSetupCompleted()
         page = intent.getStringExtra("page") ?: "home"; render()
         handleWirelessRecovery()
         if (intent.getStringExtra("page") == null) {
@@ -204,7 +199,7 @@ class DiPlayActivity : ComponentActivity() {
         }, LinearLayout.LayoutParams(dp(64), dp(56)).apply { marginEnd = dp(10) })
         header.addView(button(if (page == "home") getString(R.string.car_home) else getString(R.string.back), false) {
             if (page == "home") startActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME))
-            else { page = "home"; render() }
+            else { if (page == "connection") markSetupCompleted(); page = "home"; render() }
         }, LinearLayout.LayoutParams(dp(130), dp(56)))
         content.addView(header)
         content.addView(label("fatihdonmezdev", 13, MUTED, true).apply {
@@ -243,6 +238,8 @@ class DiPlayActivity : ComponentActivity() {
             else -> getString(R.string.wifi_only_hotspot_hint_p2p)
         }
         card.addView(label(connectionHint, 15, MUTED).apply { setPadding(0, dp(14), 0, 0) })
+        card.addView(label("${getString(R.string.bluetooth_phone_title)}: ${selectedPhoneLabel()}", 15, MUTED).apply { setPadding(0, dp(10), 0, 0) })
+        card.addView(button(getString(R.string.choose_iphone_button), false) { choosePhone() }, matchButton(8, 56))
         card.addView(button(getString(R.string.start_car_hotspot), false) { triggerCarHotspot() }, matchButton(10, 56))
         if (carHotspotOff()) {
             card.addView(label(getString(R.string.msg_car_hotspot_off, AirPlayPersistence.loadManualHotspotSsid(this)), 15, WARNING).apply { setPadding(0, dp(14), 0, 0) })
@@ -653,6 +650,46 @@ class DiPlayActivity : ComponentActivity() {
         }
     }
 
+    private var startupAssistGeneration = 0
+    private var autoBluetoothWanted = false
+
+    /** Keeps trying for the first 3 minutes after opening: car Bluetooth on, Wi-Fi off, hotspot on. */
+    private fun startStartupRadioAssist() {
+        val generation = ++startupAssistGeneration
+        autoBluetoothWanted = true
+        val deadline = System.currentTimeMillis() + STARTUP_RADIO_RETRY_MS
+        val attempt = object : Runnable {
+            override fun run() {
+                if (generation != startupAssistGeneration || isFinishing || isDestroyed) return
+                ensureCarRadiosOn()
+                if (System.currentTimeMillis() < deadline) handler.postDelayed(this, STARTUP_RADIO_INTERVAL_MS)
+                else android.util.Log.i("DiPlaySetup", "Startup radio assist finished")
+            }
+        }
+        handler.post(attempt)
+    }
+
+    private fun ensureCarRadiosOn() {
+        val adapter = getSystemService(BluetoothManager::class.java)?.adapter
+        if (adapter != null && !adapter.isEnabled && autoBluetoothWanted && !CarPlayBackgroundSession.hasSession()) {
+            val result = runCatching { enableBluetoothAdapter(adapter) }.getOrElse { false }
+            android.util.Log.i("DiPlaySetup", "Auto Bluetooth enable requested result=$result")
+        }
+        val wifi = applicationContext.getSystemService(WifiManager::class.java)
+        val wifiOn = runCatching { wifi?.isWifiEnabled == true }.getOrDefault(false)
+        if (wifi != null && wifiOn) {
+            val result = runCatching { wifi.setWifiEnabled(false) }.getOrElse { false }
+            android.util.Log.i("DiPlaySetup", "Auto car Wi-Fi disable requested result=$result")
+        }
+        if (carHotspotOff()) {
+            val accepted = CarHotspotController.enable(applicationContext)
+            android.util.Log.i("DiPlaySetup", "Auto car hotspot enable accepted=$accepted")
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun enableBluetoothAdapter(adapter: android.bluetooth.BluetoothAdapter): Boolean = adapter.enable()
+
     private fun triggerCarHotspot() {
         val accepted = CarHotspotController.enable(applicationContext)
         toast(getString(if (accepted) R.string.hotspot_start_requested else R.string.hotspot_start_failed))
@@ -699,8 +736,7 @@ class DiPlayActivity : ComponentActivity() {
     }
 
     private fun markSetupCompleted() {
-        getSharedPreferences("diplay", Context.MODE_PRIVATE).edit()
-            .putBoolean("setup_completed", true).apply()
+        DiPlayPreferences.markSetupCompleted(this)
     }
 
     private fun connectionSetup(content: LinearLayout) {
@@ -778,6 +814,13 @@ class DiPlayActivity : ComponentActivity() {
                     card.addView(label(descriptions[index], 15, MUTED).apply { setPadding(0, dp(6), 0, dp(12)) })
                 }
                 content.addView(card)
+                content.addView(space(16))
+                val btCard = card()
+                btCard.addView(label(getString(R.string.setup_bluetooth_title), 20, TEXT, true))
+                btCard.addView(label(getString(R.string.setup_bluetooth_body), 15, MUTED).apply { setPadding(0, dp(8), 0, 0) })
+                btCard.addView(label(selectedPhoneLabel(), 15, MUTED).apply { setPadding(0, dp(10), 0, 0) })
+                btCard.addView(button(getString(R.string.choose_iphone_button), false) { choosePhone() }, matchButton(10, 56))
+                content.addView(btCard)
                 content.addView(space(20))
                 val nav = row()
                 nav.addView(button(getString(R.string.setup_back), false) { setupStep = 1; render() }, LinearLayout.LayoutParams(0, dp(60), 1f))
@@ -839,7 +882,8 @@ class DiPlayActivity : ComponentActivity() {
                 }
                 card.addView(label("${getString(R.string.setup_summary_language)}: ${AppLocale.displayName(this, currentLang)}", 17, TEXT).apply { setPadding(0, 0, 0, dp(10)) })
                 card.addView(label("${getString(R.string.setup_summary_method)}: $methodLabel", 17, TEXT).apply { setPadding(0, 0, 0, dp(10)) })
-                card.addView(label("${getString(R.string.setup_summary_hotspot)}: $hotspotLabel", 17, TEXT).apply { setPadding(0, 0, 0, dp(18)) })
+                card.addView(label("${getString(R.string.setup_summary_hotspot)}: $hotspotLabel", 17, TEXT).apply { setPadding(0, 0, 0, dp(10)) })
+                card.addView(label("${getString(R.string.setup_summary_bluetooth)}: ${getString(R.string.setup_summary_bluetooth_value)}", 17, TEXT).apply { setPadding(0, 0, 0, dp(18)) })
                 card.addView(button(getString(R.string.connect_phone), true) {
                     markSetupCompleted()
                     page = "home"
@@ -1240,6 +1284,87 @@ class DiPlayActivity : ComponentActivity() {
         })
     }
 
+    private enum class BluetoothLinkState { READY, UNKNOWN, NOT_CONNECTED, NO_IPHONE, DISABLED }
+
+    /** Bluetooth is the mandatory bootstrap for every wireless CarPlay start, not just the first. */
+    private fun bluetoothLinkState(): BluetoothLinkState {
+        if (Build.VERSION.SDK_INT >= 31 && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+            return BluetoothLinkState.UNKNOWN
+        }
+        val adapter = getSystemService(BluetoothManager::class.java)?.adapter ?: return BluetoothLinkState.DISABLED
+        if (!adapter.isEnabled) return BluetoothLinkState.DISABLED
+        val bonded = runCatching { adapter.bondedDevices }.getOrNull().orEmpty()
+        val saved = DiPlayPreferences.phoneAddress(this)
+        val target = saved?.let { address -> bonded.firstOrNull { it.address.equals(address, ignoreCase = true) } }
+        if (saved != null && target == null) return BluetoothLinkState.NO_IPHONE
+        val iphone = target
+            ?: bonded.firstOrNull { it.name?.contains("iPhone", ignoreCase = true) == true }
+            ?: bonded.singleOrNull()
+            ?: return BluetoothLinkState.NO_IPHONE
+        return when (DiPlayBluetooth.isConnected(this, iphone.address)) {
+            true -> BluetoothLinkState.READY
+            false -> BluetoothLinkState.NOT_CONNECTED
+            null -> BluetoothLinkState.UNKNOWN
+        }
+    }
+
+    private var bluetoothWaitDialog: AlertDialog? = null
+    private var bluetoothWaitRunnable: Runnable? = null
+
+    private fun confirmBluetoothForCarPlay(after: () -> Unit) {
+        when (bluetoothLinkState()) {
+            BluetoothLinkState.READY, BluetoothLinkState.UNKNOWN -> after()
+            else -> bluetoothWaitingDialog(after)
+        }
+    }
+
+    /**
+     * Opens the car's Bluetooth settings and keeps the dialog alive until the iPhone is
+     * actually connected; once connected the dialog closes and CarPlay starts immediately.
+     */
+    private fun bluetoothWaitingDialog(after: () -> Unit) {
+        bluetoothWaitDialog?.dismiss()
+        bluetoothWaitRunnable?.let(handler::removeCallbacks)
+        val state = bluetoothLinkState()
+        val message = when (state) {
+            BluetoothLinkState.NOT_CONNECTED -> getString(R.string.bluetooth_not_connected_message)
+            BluetoothLinkState.DISABLED, BluetoothLinkState.NO_IPHONE -> getString(R.string.bluetooth_required_message)
+            else -> getString(R.string.bluetooth_required_message)
+        } + "\n\n" + getString(R.string.bluetooth_waiting_connection)
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(getString(R.string.bluetooth_required_title))
+            .setMessage(message)
+            .setPositiveButton(getString(R.string.open_bluetooth), null)
+            .setNegativeButton(getString(R.string.cancel), null)
+            .create()
+        bluetoothWaitDialog = dialog
+        dialog.setOnDismissListener {
+            bluetoothWaitRunnable?.let(handler::removeCallbacks)
+            bluetoothWaitRunnable = null
+            if (bluetoothWaitDialog === dialog) bluetoothWaitDialog = null
+        }
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
+            openSystem(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+        }
+        dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.setOnClickListener { dialog.dismiss() }
+        openSystem(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+        val runnable = object : Runnable {
+            override fun run() {
+                if (bluetoothWaitDialog !== dialog) return
+                when (bluetoothLinkState()) {
+                    BluetoothLinkState.READY, BluetoothLinkState.UNKNOWN -> {
+                        dialog.dismiss()
+                        after()
+                    }
+                    else -> handler.postDelayed(this, 1000L)
+                }
+            }
+        }
+        bluetoothWaitRunnable = runnable
+        handler.postDelayed(runnable, 700L)
+    }
+
     private fun connect(wireless: Boolean) {
         if (wireless && pendingCarHotspotSetup) { toast(getString(R.string.save_your_hotspot_details_in_connection_setup_first)); page = "connection"; render(); return }
         if (setupError != null) { toast(setupError!!); return }
@@ -1263,10 +1388,14 @@ class DiPlayActivity : ComponentActivity() {
             AirPlayPersistence.saveWirelessEnabled(this, wireless)
             openProjection()
         }
-        if (CarPlayBackgroundSession.hasSession()) CarPlayBackgroundSession.stop { runOnUiThread { open() } }
-        else open()
+        val launch = {
+            if (CarPlayBackgroundSession.hasSession()) CarPlayBackgroundSession.stop { runOnUiThread { open() } }
+            else open()
+        }
+        if (wireless) confirmBluetoothForCarPlay(launch) else launch()
     }
     private fun openProjection() {
+        autoBluetoothWanted = false
         startActivity(Intent(this, CarPlayHostActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT))
     }
 
@@ -1284,6 +1413,16 @@ class DiPlayActivity : ComponentActivity() {
         }
         connect(wireless = true)
         return true
+    }
+
+    private fun selectedPhoneLabel(): String {
+        val address = DiPlayPreferences.phoneAddress(this)
+            ?: return getString(R.string.bluetooth_phone_not_selected)
+        val bondedName = runCatching {
+            getSystemService(BluetoothManager::class.java)?.adapter?.bondedDevices
+                ?.firstOrNull { it.address.equals(address, ignoreCase = true) }?.name
+        }.getOrNull()
+        return getString(R.string.bluetooth_phone_selected, bondedName ?: DiPlayPreferences.phoneName(this))
     }
 
     private fun choosePhone() {
@@ -1632,6 +1771,8 @@ class DiPlayActivity : ComponentActivity() {
     private fun space(height: Int) = View(this).apply { layoutParams = LinearLayout.LayoutParams(1, dp(height)) }
     private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
     companion object {
+        private const val STARTUP_RADIO_RETRY_MS = 180_000L
+        private const val STARTUP_RADIO_INTERVAL_MS = 5_000L
         private const val HOTSPOT_START_DELAY_MS = 1_500L
         private val BG = Color.rgb(12, 17, 27)
         private val SURFACE = Color.rgb(21, 30, 44)

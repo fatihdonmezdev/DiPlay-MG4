@@ -1,5 +1,6 @@
 package com.shilapi.xcertplay.media
 
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat as AndroidAudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
@@ -22,7 +23,10 @@ import java.util.concurrent.atomic.AtomicBoolean
  * The recorder runs only while the matching audio stream is active, so callers start this after
  * the first downlink audio packet and close it on stream teardown.
  */
-internal class MicrophoneUplink(private val config: MicrophoneConfig) : Closeable {
+internal class MicrophoneUplink(
+    private val config: MicrophoneConfig,
+    private val preferredInput: AudioDeviceInfo? = null,
+) : Closeable {
     private val running = AtomicBoolean(false)
     private val firstPacketLogged = AtomicBoolean(false)
     @Volatile private var recorder: AudioRecord? = null
@@ -51,9 +55,9 @@ internal class MicrophoneUplink(private val config: MicrophoneConfig) : Closeabl
 
         val sources = when (config.audioType) {
             "telephony" -> listOf(
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
                 MediaRecorder.AudioSource.VOICE_RECOGNITION,
                 MediaRecorder.AudioSource.MIC,
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
             )
             "speechrecognition" -> listOf(
                 MediaRecorder.AudioSource.VOICE_RECOGNITION,
@@ -108,6 +112,10 @@ internal class MicrophoneUplink(private val config: MicrophoneConfig) : Closeabl
             return false
         }
 
+        if (preferredInput != null) {
+            val preferred = nextRecorder.setPreferredDevice(preferredInput)
+            Log.i(TAG, "microphone preferred device=${preferredInput.type}/${preferredInput.productName} accepted=$preferred")
+        }
         val nextSocket = try {
             DatagramSocket(null).apply {
                 reuseAddress = true
