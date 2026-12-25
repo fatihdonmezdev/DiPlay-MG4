@@ -12,6 +12,15 @@ import android.util.Log
 /** Enables the head unit's saved Android 9 SoftAP configuration on MG platform builds. */
 object CarHotspotController {
     fun enable(context: Context): Boolean {
+        // Prevent Android 9 WifiNative/SupplicantStaIfaceHal AB-BA deadlock triggered by
+        // ScanOnlyModeManager racing wpa_supplicant while SoftAP is running.
+        runCatching {
+            android.provider.Settings.Global.putInt(
+                context.contentResolver,
+                "wifi_scan_always_enabled",
+                0,
+            )
+        }
         if (CarHotspotStatus.isEnabled(context) == true) {
             Log.i(TAG, "MG hotspot already enabled")
             return true

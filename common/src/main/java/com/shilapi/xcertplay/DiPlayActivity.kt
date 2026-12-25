@@ -113,9 +113,16 @@ class DiPlayActivity : ComponentActivity() {
         pendingCarHotspotSetup = savedInstanceState?.getBoolean("pending_car_hotspot") ?: false
         setupStep = savedInstanceState?.getInt("setup_step") ?: 1
         val setupCompleted = DiPlayPreferences.setupCompletedOrMigrate(this)
+        val hotspotConfigured = AirPlayPersistence.loadManualHotspotSsid(this).isNotBlank()
         page = savedInstanceState?.getString("page")
             ?: intent.getStringExtra("page")
             ?: if (setupCompleted) "home" else "connection"
+        if (!setupCompleted && page == "connection" && savedInstanceState == null && !hotspotConfigured) {
+            // No car hotspot details saved yet: start onboarding right at the hotspot step
+            // instead of the language step so the user can enter them immediately.
+            setupStep = 3
+            pendingCarHotspotSetup = true
+        }
         render()
         CrashRecorder.consume(this)?.let { showCrashReport(it) }
         handleWirelessRecovery()
@@ -652,11 +659,21 @@ class DiPlayActivity : ComponentActivity() {
 
     private var startupAssistGeneration = 0
     private var autoBluetoothWanted = false
+    private var lastBluetoothAttemptAt = 0L
+    private var lastWifiDisableAt = 0L
+    private var lastHotspotAttemptAt = 0L
+    private var wifiDisableAttempts = 0
+    private var hotspotAttempts = 0
 
     /** Keeps trying for the first 3 minutes after opening: car Bluetooth on, Wi-Fi off, hotspot on. */
     private fun startStartupRadioAssist() {
         val generation = ++startupAssistGeneration
         autoBluetoothWanted = true
+        lastBluetoothAttemptAt = 0L
+        lastWifiDisableAt = 0L
+        lastHotspotAttemptAt = 0L
+        wifiDisableAttempts = 0
+        hotspotAttempts = 0
         val deadline = System.currentTimeMillis() + STARTUP_RADIO_RETRY_MS
         val attempt = object : Runnable {
             override fun run() {
@@ -670,20 +687,46 @@ class DiPlayActivity : ComponentActivity() {
     }
 
     private fun ensureCarRadiosOn() {
+        val now = System.currentTimeMillis()
+        val sessionActive = CarPlayBackgroundSession.hasSession()
         val adapter = getSystemService(BluetoothManager::class.java)?.adapter
-        if (adapter != null && !adapter.isEnabled && autoBluetoothWanted && !CarPlayBackgroundSession.hasSession()) {
+        if (adapter != null && !adapter.isEnabled && autoBluetoothWanted && !sessionActive &&
+            now - lastBluetoothAttemptAt >= RADIO_ACTION_COOLDOWN_MS
+        ) {
+            lastBluetoothAttemptAt = now
             val result = runCatching { enableBluetoothAdapter(adapter) }.getOrElse { false }
             android.util.Log.i("DiPlaySetup", "Auto Bluetooth enable requested result=$result")
         }
-        val wifi = applicationContext.getSystemService(WifiManager::class.java)
-        val wifiOn = runCatching { wifi?.isWifiEnabled == true }.getOrDefault(false)
-        if (wifi != null && wifiOn) {
-            val result = runCatching { wifi.setWifiEnabled(false) }.getOrElse { false }
-            android.util.Log.i("DiPlaySetup", "Auto car Wi-Fi disable requested result=$result")
-        }
-        if (carHotspotOff()) {
+        // Touch Wi-Fi / tethering only outside an active CarPlay session and never more than
+        // once per cooldown: rapid Wi-Fi off/on or SoftAP retries can kill wpa_supplicant and
+        // deadlock the Android 9 Wi-Fi stack (watchdog then restarts the framework).
+        if (sessionActive) return
+        val manualHotspot = AirPlayPersistence.loadWirelessHotspotMode(this) == WirelessHotspotMode.MANUAL
+        if (!manualHotspot) return
+        val hotspotOn = com.shilapi.xcertplay.network.CarHotspotStatus.isEnabled(this) != false
+        // Try enabling the car hotspot at most twice per launch (immediately, then once
+        // more after 30 s). Never touch Wi-Fi STA.
+        if (hotspotAttempts == 0) {
+            hotspotAttempts = 1
             val accepted = CarHotspotController.enable(applicationContext)
-            android.util.Log.i("DiPlaySetup", "Auto car hotspot enable accepted=$accepted")
+            android.util.Log.i("DiPlaySetup", "Auto car hotspot enable attempt=1 accepted=$accepted")
+            for (delayMs in longArrayOf(1_500L, 3_000L, 6_000L)) {
+                handler.postDelayed({
+                    if (!isFinishing && !isDestroyed && page == "home") render()
+                }, delayMs)
+            }
+            handler.postDelayed({
+                if (!isFinishing && !isDestroyed && !sessionActive && hotspotAttempts == 1 &&
+                    com.shilapi.xcertplay.network.CarHotspotStatus.isEnabled(this) == false
+                ) {
+                    hotspotAttempts = 2
+                    val retry = CarHotspotController.enable(applicationContext)
+                    android.util.Log.i("DiPlaySetup", "Auto car hotspot enable attempt=2 accepted=$retry")
+                    handler.postDelayed({
+                        if (!isFinishing && !isDestroyed && page == "home") render()
+                    }, 1_500L)
+                }
+            }, 30_000L)
         }
     }
 
@@ -1773,6 +1816,8 @@ class DiPlayActivity : ComponentActivity() {
     companion object {
         private const val STARTUP_RADIO_RETRY_MS = 180_000L
         private const val STARTUP_RADIO_INTERVAL_MS = 5_000L
+        private const val RADIO_ACTION_COOLDOWN_MS = 30_000L
+        private const val MAX_HOTSPOT_ATTEMPTS = 4
         private const val HOTSPOT_START_DELAY_MS = 1_500L
         private val BG = Color.rgb(12, 17, 27)
         private val SURFACE = Color.rgb(21, 30, 44)
