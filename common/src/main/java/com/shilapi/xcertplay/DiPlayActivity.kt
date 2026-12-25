@@ -1357,7 +1357,7 @@ class DiPlayActivity : ComponentActivity() {
     private fun confirmBluetoothForCarPlay(after: () -> Unit) {
         when (bluetoothLinkState()) {
             BluetoothLinkState.READY, BluetoothLinkState.UNKNOWN -> after()
-            else -> bluetoothWaitingDialog(after)
+            else -> after()
         }
     }
 
@@ -1395,7 +1395,6 @@ class DiPlayActivity : ComponentActivity() {
             openSystem(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
         }
         dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.setOnClickListener { dialog.dismiss() }
-        openSystem(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
         val runnable = object : Runnable {
             override fun run() {
                 if (bluetoothWaitDialog !== dialog) return
