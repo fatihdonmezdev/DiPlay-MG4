@@ -1378,6 +1378,10 @@ class DiPlayActivity : ComponentActivity() {
             .setTitle(getString(R.string.bluetooth_required_title))
             .setMessage(message)
             .setPositiveButton(getString(R.string.open_bluetooth), null)
+            .setNeutralButton(getString(R.string.connect)) { _, _ ->
+                bluetoothWaitDialog?.dismiss()
+                after()
+            }
             .setNegativeButton(getString(R.string.cancel), null)
             .create()
         bluetoothWaitDialog = dialog
