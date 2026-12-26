@@ -1,0 +1,33 @@
+shared/src/main/java/com/shilapi/xcertplay/airplay/MicrophonePacketizer.kt
+  s_8615420408adc8::t_249a9308d84262 20-21,30
+shared/src/main/java/com/shilapi/xcertplay/airplay/AudioStream.kt
+  s_8615420408adc8::t_977f90e20ff145 49,168-175
+shared/src/main/java/com/shilapi/xcertplay/media/MicrophoneUplink.kt
+  s_8615420408adc8::t_249a9308d84262 85
+  s_8615420408adc8::t_2dded5213b59ab 18-19,21,39-47,148-153,155,172-173,179-181,193-205,213,233,246-284,344,352,382-385
+mobile/build.gradle.kts
+  s_8615420408adc8::t_977f90e20ff145 20-21
+shared/src/main/java/com/shilapi/xcertplay/airplay/CarPlayMediaEngine.kt
+  s_8615420408adc8::t_249a9308d84262 427-440,443,484
+scripts/build_mg4.sh
+  s_8615420408adc8::t_977f90e20ff145 29
+shared/src/main/java/com/shilapi/xcertplay/media/OpusEncoder.kt
+  s_8615420408adc8::t_249a9308d84262 17-18,22,44,51,60,163-165,171
+  s_8615420408adc8::t_2dded5213b59ab 46-47
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "839b6541e6d656436ee7aa61593b12459b44d5f2",
+  "prompts": {},
+  "sessions": {
+    "s_8615420408adc8": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "4856cc3a-0e2b-4871-82dd-b60b88b84b8e",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "fatihdonmezdev <fdonmez_1512@hotmail.com>"
+    }
+  }
+}
