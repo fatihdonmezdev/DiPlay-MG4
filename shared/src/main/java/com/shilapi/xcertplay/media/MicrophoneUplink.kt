@@ -42,13 +42,14 @@ internal class MicrophoneUplink(
         } else {
             AndroidAudioFormat.CHANNEL_IN_MONO
         }
+        val captureRate = if (config.sampleRate == 48_000 && config.channels == 1) 16_000 else config.sampleRate
         val minBuffer = AudioRecord.getMinBufferSize(
-            config.sampleRate,
+            captureRate,
             channelMask,
             AndroidAudioFormat.ENCODING_PCM_16BIT,
         )
         if (minBuffer <= 0) {
-            Log.w(TAG, "microphone unavailable rate=${config.sampleRate} channels=${config.channels}")
+            Log.w(TAG, "microphone unavailable rate=$captureRate channels=${config.channels}")
             running.set(false)
             return false
         }
@@ -87,7 +88,7 @@ internal class MicrophoneUplink(
                     .setAudioFormat(
                         AndroidAudioFormat.Builder()
                             .setEncoding(AndroidAudioFormat.ENCODING_PCM_16BIT)
-                            .setSampleRate(config.sampleRate)
+                            .setSampleRate(captureRate)
                             .setChannelMask(channelMask)
                             .build(),
                     )
@@ -112,10 +113,8 @@ internal class MicrophoneUplink(
             return false
         }
 
-        if (preferredInput != null) {
-            val preferred = nextRecorder.setPreferredDevice(preferredInput)
-            Log.i(TAG, "microphone preferred device=${preferredInput.type}/${preferredInput.productName} accepted=$preferred")
-        }
+        // Do not call setPreferredDevice on MG4: default VOICE_RECOGNITION routing matches
+        // FatihsMG4's clean 16 kHz capture path.
         val nextSocket = try {
             DatagramSocket(null).apply {
                 reuseAddress = true
@@ -134,7 +133,7 @@ internal class MicrophoneUplink(
         opusEncoder = nextEncoder
         return try {
             nextRecorder.startRecording()
-            thread = Thread({ capture(nextRecorder, nextSocket) }, "carplay-mic").apply {
+            thread = Thread({ capture(nextRecorder, nextSocket, captureRate) }, "carplay-mic").apply {
                 isDaemon = true
                 start()
             }
@@ -152,11 +151,15 @@ internal class MicrophoneUplink(
         }
     }
 
-    private fun capture(recorder: AudioRecord, socket: DatagramSocket) {
-        val frame = ByteArray(config.frameBytes)
+    private fun capture(recorder: AudioRecord, socket: DatagramSocket, captureRate: Int) {
+        val upsample = captureRate == 16_000 && config.sampleRate == 48_000 && config.channels == 1
+        val capFrameBytes = if (upsample) config.frameBytes / 3 else config.frameBytes
+        val frame = ByteArray(capFrameBytes)
+        val outFrame = if (upsample) ByteArray(config.frameBytes) else frame
         val readBuffer = ByteArray(maxOf(frame.size, MIN_READ_BYTES))
         val counters = MicrophoneCounters()
         var filled = 0
+        var prevSample = 0
         try {
             while (running.get()) {
                 val count = recorder.read(readBuffer, 0, readBuffer.size, AudioRecord.READ_BLOCKING)
@@ -174,7 +177,26 @@ internal class MicrophoneUplink(
                     filled += copied
                     offset += copied
                     if (filled == frame.size) {
-                        sendFrame(socket, counters, frame)
+                        if (upsample) {
+                            val inSamples = frame.size / 2
+                            var outIdx = 0
+                            for (i in 0 until inSamples) {
+                                val lo = frame[i * 2].toInt() and 0xFF
+                                val hi = frame[i * 2 + 1].toInt() and 0xFF
+                                val cur = ((hi shl 8) or lo).toShort().toInt()
+                                val s0 = prevSample + (cur - prevSample) / 3
+                                val s1 = prevSample + ((cur - prevSample) * 2) / 3
+                                val s2 = cur
+                                outFrame[outIdx++] = (s0 and 0xFF).toByte()
+                                outFrame[outIdx++] = ((s0 shr 8) and 0xFF).toByte()
+                                outFrame[outIdx++] = (s1 and 0xFF).toByte()
+                                outFrame[outIdx++] = ((s1 shr 8) and 0xFF).toByte()
+                                outFrame[outIdx++] = (s2 and 0xFF).toByte()
+                                outFrame[outIdx++] = ((s2 shr 8) and 0xFF).toByte()
+                                prevSample = cur
+                            }
+                        }
+                        sendFrame(socket, counters, outFrame)
                         filled = 0
                     }
                 }
