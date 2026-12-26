@@ -17,7 +17,8 @@ data class MicrophoneConfig(
 ) {
     val samplesPerPacket: Int
         get() = if (codec == AudioCodecKind.OPUS) {
-            OPUS_SAMPLES_PER_PACKET
+            // RTP clock runs at the negotiated Opus rate: 320 @16k, 480 @24k, 960 @48k per 20 ms.
+            maxOf(1, sampleRate * OPUS_FRAME_MILLIS / 1000)
         } else {
             maxOf(1, sampleRate * frameMillis / 1000)
         }
@@ -26,7 +27,7 @@ data class MicrophoneConfig(
         get() = samplesPerPacket * channels * 2
 
     private companion object {
-        const val OPUS_SAMPLES_PER_PACKET = 960
+        const val OPUS_FRAME_MILLIS = 20
     }
 }
 

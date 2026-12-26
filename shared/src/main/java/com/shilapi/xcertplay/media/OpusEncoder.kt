@@ -14,11 +14,12 @@ import java.io.Closeable
  * microphone uplink. Uses platform MediaCodec when available and falls back to the
  * pure-Java Concentus software encoder on Android 9 head units.
  */
-internal class OpusEncoder(bitrate: Int) : Closeable {
+internal class OpusEncoder(bitrate: Int, private val sampleRate: Int = 48_000) : Closeable {
+    private val frameSamples = sampleRate / 50 // 20 ms
     private val codec: MediaCodec? = try {
         val format = MediaFormat.createAudioFormat(
             MediaFormat.MIMETYPE_AUDIO_OPUS,
-            SAMPLE_RATE,
+            sampleRate,
             CHANNELS,
         ).apply {
             setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
@@ -40,13 +41,14 @@ internal class OpusEncoder(bitrate: Int) : Closeable {
     }
     private val softEncoder: SoftwareOpusEncoder? = if (codec == null) {
         try {
-            SoftwareOpusEncoder(SAMPLE_RATE, CHANNELS, OpusApplication.OPUS_APPLICATION_VOIP).apply {
+            SoftwareOpusEncoder(sampleRate, CHANNELS, OpusApplication.OPUS_APPLICATION_VOIP).apply {
                 setBitrate(32_000)
-                complexity = 5
+                // MT2712 A35 cores cannot sustain complexity 5 in pure Java within the 20 ms budget.
+                complexity = 1
                 signalType = OpusSignal.OPUS_SIGNAL_VOICE
                 useVBR = false
             }.also {
-                Log.i(TAG, "Opus microphone encoder started (Concentus software) bitrate=$bitrate")
+                Log.i(TAG, "Opus microphone encoder started (Concentus software) rate=$sampleRate bitrate=32000")
             }
         } catch (error: Exception) {
             Log.w(TAG, "Concentus software Opus encoder failed to start", error)
@@ -55,7 +57,7 @@ internal class OpusEncoder(bitrate: Int) : Closeable {
     } else {
         null
     }
-    private val softPcm = ShortArray(FRAME_SAMPLES)
+    private val softPcm = ShortArray(frameSamples)
     private val softOut = ByteArray(1_276)
     private val bufferInfo = MediaCodec.BufferInfo()
     private var presentationTimeUs = 0L
@@ -158,15 +160,15 @@ internal class OpusEncoder(bitrate: Int) : Closeable {
     }
 
     private fun encodeSoftware(sw: SoftwareOpusEncoder, pcm: ByteArray): List<ByteArray> {
-        val sampleCount = minOf(FRAME_SAMPLES, pcm.size / 2)
-        if (sampleCount < FRAME_SAMPLES) return emptyList()
-        for (i in 0 until FRAME_SAMPLES) {
+        val sampleCount = minOf(frameSamples, pcm.size / 2)
+        if (sampleCount < frameSamples) return emptyList()
+        for (i in 0 until frameSamples) {
             val lo = pcm[i * 2].toInt() and 0xFF
             val hi = pcm[i * 2 + 1].toInt() and 0xFF
             softPcm[i] = ((hi shl 8) or lo).toShort()
         }
         return try {
-            val encodedLen = sw.encode(softPcm, 0, FRAME_SAMPLES, softOut, 0, softOut.size)
+            val encodedLen = sw.encode(softPcm, 0, frameSamples, softOut, 0, softOut.size)
             if (encodedLen <= 0) return emptyList()
             val packet = softOut.copyOf(encodedLen)
             outputPackets++
@@ -186,9 +188,7 @@ internal class OpusEncoder(bitrate: Int) : Closeable {
 
     private companion object {
         const val TAG = "xcertplay-usb"
-        const val SAMPLE_RATE = 48_000
         const val CHANNELS = 1
-        const val FRAME_SAMPLES = 960 // 20 ms @ 48 kHz
         const val INPUT_TIMEOUT_US = 10_000L
         const val INPUT_DURATION_US = 20_000L
         const val MAX_INPUT_BYTES = 4_096

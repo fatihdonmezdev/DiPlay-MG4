@@ -46,6 +46,7 @@ class AudioStream(
 
     private val closed = AtomicBoolean(false)
     private val receivedPackets = AtomicInteger()
+    private var lastRtpTimestamp = 0
     private val decryptedPackets = AtomicInteger()
     private val authenticationFailures = AtomicInteger()
     private val resendRequestSequence = AtomicInteger()
@@ -164,6 +165,14 @@ class AudioStream(
                 val shortNonce = wire.copyOfRange(sealedEnd, wire.size)
                 val nonce = ByteArray(12).also { shortNonce.copyInto(it, 4) }
                 val sample = readU32Be(wire, 4)
+                if (packetNumber in 2..6) {
+                    android.util.Log.i(
+                        TAG,
+                        "audio stream type=$streamType rtp seq=$sequence " +
+                            "deltaTs=${sample - lastRtpTimestamp} bytes=${wire.size}",
+                    )
+                }
+                lastRtpTimestamp = sample
 
                 val payload = try {
                     AirPlayCrypto.chachaOpen(key, nonce, sealed, aad)

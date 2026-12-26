@@ -424,9 +424,23 @@ class CarPlayMediaEngine(
             formatBits and OPUS_24K != 0L -> 64_000
             else -> 48_000
         }
+        // Phone calls and WhatsApp voice notes negotiate Opus 16 kHz (0x10000000); Siri/Gemini
+        // negotiate 48 kHz. Treating 16 kHz as 48 kHz stamps every 20 ms packet as 60 ms and the
+        // phone plays the voice chopped.
+        val micSampleRate = if (format.codec == AudioCodecKind.OPUS) {
+            when {
+                formatBits and OPUS_48K != 0L -> 48_000
+                formatBits and OPUS_24K != 0L -> 24_000
+                formatBits and OPUS_16K != 0L -> 16_000
+                else -> format.sampleRate
+            }
+        } else {
+            format.sampleRate
+        }
+        Log.i(TAG, "microphone opus/pcm rate=$micSampleRate formatBits=0x${formatBits.toString(16)} codec=${format.codec}")
         return MicrophoneConfig(
             audioType = format.audioType,
-            sampleRate = format.sampleRate,
+            sampleRate = micSampleRate,
             channels = format.channels,
             payloadType = type,
             frameMillis = frameMillis,
@@ -467,6 +481,7 @@ class CarPlayMediaEngine(
         const val IAP_DATASTREAM_UUID = "E9459FD0-BCAD-4C45-820F-1E72447EF2F2"
         const val VIDEO_SETTINGS_STREAM_ID = 2L
         const val FIRST_REMOTE_CONTROL_STREAM_ID = 3L
+        const val OPUS_16K = 0x10000000L
         const val OPUS_24K = 0x20000000L
         const val OPUS_48K = 0x40000000L
     }

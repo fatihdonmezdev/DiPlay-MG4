@@ -15,7 +15,10 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Captures one PCM microphone stream and sends it back to the phone as sealed CarPlay RTP.
@@ -33,6 +36,15 @@ internal class MicrophoneUplink(
     @Volatile private var socket: DatagramSocket? = null
     @Volatile private var opusEncoder: OpusEncoder? = null
     private var thread: Thread? = null
+    private var senderThread: Thread? = null
+
+    /**
+     * Captured (already upsampled) frames waiting for encode + send. Capture and encode run on
+     * separate threads so a slow software Opus encode never stalls AudioRecord.read(); a stalled
+     * reader makes the HAL overrun and silently drop ~30% of the voice on MG4.
+     */
+    private val frameQueue = ArrayBlockingQueue<ByteArray>(FRAME_QUEUE_CAPACITY)
+    private val droppedFrames = AtomicInteger(0)
 
     fun start(): Boolean {
         if (!running.compareAndSet(false, true)) return true
@@ -70,7 +82,7 @@ internal class MicrophoneUplink(
             )
         }
         val nextEncoder = if (config.codec == AudioCodecKind.OPUS) {
-            OpusEncoder(config.bitrate ?: 48_000).takeIf { it.available }
+            OpusEncoder(config.bitrate ?: 48_000, config.sampleRate).takeIf { it.available }
         } else {
             null
         }
@@ -133,8 +145,14 @@ internal class MicrophoneUplink(
         opusEncoder = nextEncoder
         return try {
             nextRecorder.startRecording()
-            thread = Thread({ capture(nextRecorder, nextSocket, captureRate) }, "carplay-mic").apply {
+            frameQueue.clear()
+            senderThread = Thread({ sendLoop(nextSocket) }, "carplay-mic-send").apply {
                 isDaemon = true
+                start()
+            }
+            thread = Thread({ capture(nextRecorder, captureRate) }, "carplay-mic").apply {
+                isDaemon = true
+                priority = Thread.MAX_PRIORITY
                 start()
             }
             Log.i(
@@ -151,14 +169,16 @@ internal class MicrophoneUplink(
         }
     }
 
-    private fun capture(recorder: AudioRecord, socket: DatagramSocket, captureRate: Int) {
+    private fun capture(recorder: AudioRecord, captureRate: Int) {
+        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
         val upsample = captureRate == 16_000 && config.sampleRate == 48_000 && config.channels == 1
         val capFrameBytes = if (upsample) config.frameBytes / 3 else config.frameBytes
         val frame = ByteArray(capFrameBytes)
-        val outFrame = if (upsample) ByteArray(config.frameBytes) else frame
         val readBuffer = ByteArray(maxOf(frame.size, MIN_READ_BYTES))
-        val counters = MicrophoneCounters()
         var filled = 0
+        val startedAt = android.os.SystemClock.elapsedRealtime()
+        var capturedBytes = 0L
+        var lastStatsAt = startedAt
         var prevSample = 0
         try {
             while (running.get()) {
@@ -170,6 +190,19 @@ internal class MicrophoneUplink(
                 if (count == 0) {
                     continue
                 }
+                capturedBytes += count
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (now - lastStatsAt >= STATS_INTERVAL_MS) {
+                    lastStatsAt = now
+                    val elapsed = (now - startedAt).coerceAtLeast(1)
+                    val capturedMs = capturedBytes * 1000 / (captureRate.toLong() * config.channels * 2)
+                    Log.i(
+                        TAG,
+                        "microphone capture stats elapsedMs=$elapsed capturedMs=$capturedMs " +
+                            "ratio=${capturedMs * 100 / elapsed}% queued=${frameQueue.size} " +
+                            "dropped=${droppedFrames.get()}",
+                    )
+                }
                 var offset = 0
                 while (offset < count && running.get()) {
                     val copied = minOf(frame.size - filled, count - offset)
@@ -177,6 +210,7 @@ internal class MicrophoneUplink(
                     filled += copied
                     offset += copied
                     if (filled == frame.size) {
+                        val outFrame = if (upsample) ByteArray(config.frameBytes) else frame.copyOf()
                         if (upsample) {
                             val inSamples = frame.size / 2
                             var outIdx = 0
@@ -196,7 +230,7 @@ internal class MicrophoneUplink(
                                 prevSample = cur
                             }
                         }
-                        sendFrame(socket, counters, outFrame)
+                        enqueueFrame(outFrame)
                         filled = 0
                     }
                 }
@@ -206,6 +240,45 @@ internal class MicrophoneUplink(
         } finally {
             running.set(false)
             release()
+        }
+    }
+
+    private fun enqueueFrame(frame: ByteArray) {
+        while (!frameQueue.offer(frame)) {
+            // Encoder is behind: drop the oldest frame so latency stays bounded.
+            if (frameQueue.poll() != null) droppedFrames.incrementAndGet()
+        }
+    }
+
+    private fun sendLoop(socket: DatagramSocket) {
+        val counters = MicrophoneCounters()
+        var encodedFrames = 0
+        var encodeNanosTotal = 0L
+        var encodeNanosMax = 0L
+        try {
+            while (running.get()) {
+                val frame = frameQueue.poll(SENDER_POLL_MS, TimeUnit.MILLISECONDS) ?: continue
+                val started = System.nanoTime()
+                sendFrame(socket, counters, frame)
+                val spent = System.nanoTime() - started
+                encodeNanosTotal += spent
+                if (spent > encodeNanosMax) encodeNanosMax = spent
+                encodedFrames++
+                if (encodedFrames % STATS_FRAMES == 0) {
+                    Log.i(
+                        TAG,
+                        "microphone encode stats frames=$encodedFrames " +
+                            "avgMs=${encodeNanosTotal / encodedFrames / 1_000_000.0} " +
+                            "maxMs=${encodeNanosMax / 1_000_000.0} frameMs=${config.frameMillis} " +
+                            "dropped=${droppedFrames.get()}",
+                    )
+                    encodeNanosMax = 0L
+                }
+            }
+        } catch (error: Exception) {
+            if (running.get()) Log.e(TAG, "microphone send failed", error)
+        } finally {
+            running.set(false)
         }
     }
 
@@ -268,7 +341,7 @@ internal class MicrophoneUplink(
         } catch (_: Exception) {
             // Best effort.
         }
-        thread?.let { worker ->
+        listOfNotNull(thread, senderThread).forEach { worker ->
             try {
                 worker.join(CLOSE_JOIN_MILLIS)
             } catch (_: InterruptedException) {
@@ -276,6 +349,7 @@ internal class MicrophoneUplink(
             }
             if (worker.isAlive) worker.interrupt()
         }
+        frameQueue.clear()
         release()
     }
 
@@ -305,5 +379,9 @@ internal class MicrophoneUplink(
         const val TAG = "xcertplay-usb"
         const val MIN_READ_BYTES = 2_048
         const val CLOSE_JOIN_MILLIS = 500L
+        const val FRAME_QUEUE_CAPACITY = 25 // 500 ms of 20 ms frames
+        const val SENDER_POLL_MS = 100L
+        const val STATS_INTERVAL_MS = 2_000L
+        const val STATS_FRAMES = 100
     }
 }
